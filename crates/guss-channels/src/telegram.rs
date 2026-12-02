@@ -212,6 +212,37 @@ where
 /// "/paylink John": asks Friday for a Paystack page for everything John
 /// owes, as the person asking, and leaves a note so friday_sync checks
 /// it until John pays (then records "John paid").
+/// Asks the shop's till to print or open its drawer (Friday's till jobs).
+async fn till_job<P, S>(
+    orchestrator: &Orchestrator<P, S>,
+    friday: &FridayClient,
+    user_id: i64,
+    job: serde_json::Value,
+    language: &str,
+) -> String
+where
+    P: LlmProvider,
+    S: Store,
+{
+    let token = match friday.token_for(user_id).await {
+        Ok(Some(t)) => t,
+        _ => return telegram_ux::link_first(language, &orchestrator.business().name),
+    };
+    match friday.post(&token, "/api/invoicing/pos/jobs", &job).await {
+        Ok(v) => telegram_ux::till_job_sent(language, v["register"].as_str().unwrap_or("the till")),
+        Err(crate::friday::FridayError::Status { body, .. }) => {
+            telegram_ux::till_job_failed(language, &friday_reason(&body))
+        }
+        Err(crate::friday::FridayError::Forbidden(why)) => {
+            telegram_ux::till_job_failed(language, &why)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't send a till job");
+            telegram_ux::till_job_failed(language, "Friday didn't answer; try again")
+        }
+    }
+}
+
 async fn pay_link<P, S>(
     orchestrator: &Orchestrator<P, S>,
     friday: &FridayClient,
@@ -973,6 +1004,35 @@ where
                 (Some(_), None) => telegram_ux::link_unavailable(&language),
                 (Some(customer), Some(f)) => {
                     pay_link(orchestrator, f, &actor, user_id, customer, &language).await
+                }
+            };
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+        Some(Command::Print(arg)) => {
+            let reply = match (arg.as_deref(), friday) {
+                (None, _) => telegram_ux::print_usage(&language),
+                (Some(_), None) => telegram_ux::link_unavailable(&language),
+                (Some(a), Some(f)) => {
+                    till_job(
+                        orchestrator,
+                        f,
+                        user_id,
+                        telegram_ux::print_job(a),
+                        &language,
+                    )
+                    .await
+                }
+            };
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+        Some(Command::Drawer) => {
+            let reply = match friday {
+                None => telegram_ux::link_unavailable(&language),
+                Some(f) => {
+                    let job = serde_json::json!({"kind": "open_drawer"});
+                    till_job(orchestrator, f, user_id, job, &language).await
                 }
             };
             send_text(bot, chat_id, &reply).await?;
