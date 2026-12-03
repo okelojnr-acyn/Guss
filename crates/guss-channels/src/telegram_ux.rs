@@ -96,6 +96,11 @@ pub enum Command {
     StartLink(String),
     /// Opens the scanner (plan 16.3).
     Scan,
+    /// "/print A12" reprints a receipt on the till; "/print any note" prints
+    /// the note. The till open on the shop's PC does it (a bot can't reach USB).
+    Print(Option<String>),
+    /// Opens the till's cash drawer (managers only; Friday checks).
+    Drawer,
     Unknown,
 }
 
@@ -126,6 +131,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "paylink" | "tautanbayar" | "kiungo" => Command::PayLink(arg),
         "retry" | "kirimulang" | "tumatena" => Command::Retry(arg),
         "scan" | "pindai" | "skani" => Command::Scan,
+        "print" | "cetak" | "chapa" => Command::Print(arg),
+        "drawer" | "laci" | "droo" => Command::Drawer,
         _ => Command::Unknown,
     })
 }
@@ -734,8 +741,60 @@ pub fn scan_not_set_up(language: &str) -> &'static str {
     )
 }
 
+pub fn print_usage(language: &str) -> String {
+    if is_id(language) {
+        "Tulis nomor struk atau catatan: /print A12".into()
+    } else if is_sw(language) {
+        "Andika namba ya risiti au ujumbe: /print A12".into()
+    } else {
+        "Say which receipt, or the note to print: /print A12".into()
+    }
+}
+
+/// The till got the job; it prints or opens within a few seconds if it's open.
+pub fn till_job_sent(language: &str, till: &str) -> String {
+    if is_id(language) {
+        format!("Dikirim ke {till}. Kasir harus terbuka di PC toko.")
+    } else if is_sw(language) {
+        format!("Imetumwa kwa {till}. Till lazima iwe wazi kwenye kompyuta ya duka.")
+    } else {
+        format!("Sent to {till}. It happens in a few seconds if the till is open on the shop's PC.")
+    }
+}
+
+pub fn till_job_failed(language: &str, why: &str) -> String {
+    if is_id(language) {
+        format!("Tidak bisa: {why}")
+    } else if is_sw(language) {
+        format!("Imeshindikana: {why}")
+    } else {
+        format!("Couldn't: {why}")
+    }
+}
+
+/// "A12" is a receipt number; anything with a space is a note to print.
+pub fn print_job(arg: &str) -> serde_json::Value {
+    let arg = arg.trim();
+    if arg.contains(char::is_whitespace) {
+        serde_json::json!({"kind": "print_text", "text": arg})
+    } else {
+        serde_json::json!({"kind": "print_receipt", "number": arg})
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn print_and_drawer_reach_the_till() {
+        assert_eq!(
+            parse_command("/print A12"),
+            Some(Command::Print(Some("A12".into())))
+        );
+        assert_eq!(parse_command("/droo"), Some(Command::Drawer));
+        assert_eq!(print_job("A12")["kind"], "print_receipt");
+        assert_eq!(print_job("Sugar 2kg for Juma")["kind"], "print_text");
+    }
     use super::*;
 
     #[test]
