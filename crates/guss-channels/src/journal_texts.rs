@@ -207,15 +207,6 @@ pub fn decision_notice(entry: i64, approved: bool, by: &str, language: &str) -> 
     }
 }
 
-pub fn longer_reports_not_allowed(language: &str) -> &'static str {
-    pick(
-        language,
-        "Week and month reports are for the owner and managers. /report shows today.",
-        "Laporan mingguan dan bulanan hanya untuk pemilik dan manajer. /report menampilkan hari ini.",
-        "Ripoti za wiki na mwezi ni za mwenye duka na mameneja tu. /report inaonyesha ya leo.",
-    )
-}
-
 pub fn retry_not_allowed(language: &str) -> &'static str {
     match lang(language) {
         Lang::Id => "Hanya pemilik atau manajer yang bisa mengirim ulang catatan ke Friday.",
@@ -277,18 +268,16 @@ fn period(window: guss_core::store::TimeWindow, language: &str) -> &'static str 
     use guss_core::store::TimeWindow::*;
     match window {
         Day => pick(language, "today", "hari ini", "leo"),
-        Week => pick(
+        Week => pick(language, "this week", "minggu ini", "wiki hii"),
+        Month => pick(language, "this month", "bulan ini", "mwezi huu"),
+        Quarter => pick(
             language,
-            "in the last 7 days",
-            "7 hari terakhir",
-            "katika siku 7 zilizopita",
+            "in the last 3 months",
+            "dalam 3 bulan terakhir",
+            "katika miezi 3 iliyopita",
         ),
-        Month => pick(
-            language,
-            "in the last 30 days",
-            "30 hari terakhir",
-            "katika siku 30 zilizopita",
-        ),
+        LastWeek => pick(language, "last week", "minggu lalu", "wiki iliyopita"),
+        LastMonth => pick(language, "last month", "bulan lalu", "mwezi uliopita"),
     }
 }
 

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use guss_core::domain::SourceChannel;
-use guss_core::people::{Action, Actor, Role};
-use guss_core::store::{Store, TimeWindow};
+use guss_core::people::{Actor, Role};
+use guss_core::store::Store;
 use guss_llm::LlmProvider;
 use guss_scheduler::ReportSink;
 use guss_voice::AudioFormat;
@@ -351,14 +351,14 @@ async fn parcels(
     for (code, _) in codes {
         let body = serde_json::json!({"code": code, "action": action});
         lines.push(match friday.post(token, "/api/fleets/parcels/scan", &body).await {
-            Ok(_) => format!("✅ {code}: {done}"),
+            Ok(_) => format!("{code}: {done}"),
             Err(crate::friday::FridayError::Forbidden(m)) if m.contains("guss has no") => {
                 return "Guss may not use Fleets yet (Friday: Apps & integrations, Guss, Fleets: write).".into();
             }
             Err(crate::friday::FridayError::Forbidden(m) | crate::friday::FridayError::Status { body: m, .. }) => {
-                format!("❌ {code}: {}", friday_reason(&m))
+                format!("{code}: not done, {}", friday_reason(&m))
             }
-            Err(e) => format!("❌ {code}: {e}"),
+            Err(e) => format!("{code}: not done, {e}"),
         });
     }
     lines.join("\n")
@@ -910,9 +910,6 @@ where
         }
         Some(Command::Report(arg)) => {
             let reply = match telegram_ux::report_window(arg.as_deref()) {
-                Some(window) if window != TimeWindow::Day && !role.can(Action::ReportLonger) => {
-                    crate::journal_texts::longer_reports_not_allowed(&language).to_string()
-                }
                 Some(window) => orchestrator
                     .handle_report_for(&actor, window)
                     .await
@@ -923,7 +920,7 @@ where
             return Ok(());
         }
         Some(Command::History) => {
-            let reply = orchestrator.history(15).await.map_err(api)?;
+            let reply = orchestrator.history(&actor, 15).await.map_err(api)?;
             send_text(bot, chat_id, &reply).await?;
             return Ok(());
         }
@@ -1405,8 +1402,8 @@ mod tests {
         let codes = vec![("WB-1".to_string(), 1.0), ("WB-9".to_string(), 1.0)];
         assert_eq!(
             parcels(&friday, "tok", "out", &codes).await,
-            "✅ WB-1: out for delivery, with you
-❌ WB-9: no parcel WB-9; scan it in first"
+            "WB-1: out for delivery, with you
+WB-9: not done, no parcel WB-9; scan it in first"
         );
     }
 

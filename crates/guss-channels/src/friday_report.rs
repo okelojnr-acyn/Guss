@@ -7,6 +7,7 @@ use chrono::{DateTime, Days, NaiveDateTime, Utc};
 use guss_core::domain::{BusinessEvent, Sale, SourceChannel};
 use guss_core::money::CurrencyAmount;
 use guss_core::store::StockLevel;
+use guss_insights::PaidInvoice;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -48,6 +49,8 @@ pub struct FromFriday {
     /// Paid on invoices, per currency; empty if the person can't read
     /// invoices.
     pub invoices_paid: Vec<CurrencyAmount>,
+    /// Each invoice paid; empty on a Friday that can't list them.
+    pub paid_invoices: Vec<PaidInvoice>,
     /// Friday's low stock; None leaves Guss's own.
     pub low_stock: Option<Vec<StockLevel>>,
 }
@@ -56,11 +59,12 @@ pub async fn read(
     friday: &FridayClient,
     token: &str,
     business_id: Uuid,
-    since: DateTime<Utc>,
+    span: (DateTime<Utc>, DateTime<Utc>),
 ) -> FromFriday {
-    let (till, invoices, stock) = tokio::join!(
-        till_sales(friday, token, business_id, since),
-        invoices_paid(friday, token, since),
+    let (till, invoices, lines, stock) = tokio::join!(
+        till_sales(friday, token, business_id, span),
+        invoices_paid(friday, token, span),
+        paid_invoices(friday, token, span),
         low_stock(friday, token),
     );
     FromFriday {
@@ -71,13 +75,18 @@ pub async fn read(
             }
             Vec::new()
         }),
+        paid_invoices: lines.unwrap_or_else(|e| {
+            if !matches!(e, FridayError::Forbidden(_)) {
+                tracing::warn!(error = %e, "paid invoices not listed for the report");
+            }
+            Vec::new()
+        }),
         low_stock: stock.ok(),
     }
 }
 
 /// `start=..&end=..` for Friday, in UTC with no `+` to escape.
-fn period(since: DateTime<Utc>) -> String {
-    let until = Utc::now() + chrono::Duration::hours(1);
+fn period((since, until): (DateTime<Utc>, DateTime<Utc>)) -> String {
     format!(
         "start={}&end={}",
         since.format("%Y-%m-%dT%H:%M:%SZ"),
@@ -103,18 +112,18 @@ fn missing(e: &FridayError) -> bool {
     )
 }
 
-/// The tills' paid sales (and returns, negative) since `since`, as the
+/// The tills' paid sales (and returns, negative) in `span`, as the
 /// person behind `token` may see them (Friday scopes staff to their own):
 /// one request, added up by Friday per item.
 pub async fn till_sales(
     friday: &FridayClient,
     token: &str,
     business_id: Uuid,
-    since: DateTime<Utc>,
+    span: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<Vec<BusinessEvent>, FridayError> {
     let path = format!(
         "/api/invoicing/pos/sales-summary?{}&channel=till",
-        period(since)
+        period(span)
     );
     match friday.get(token, &path).await {
         Ok(rows) => {
@@ -125,7 +134,7 @@ pub async fn till_sales(
                 .flat_map(|r| split(r.total_cents, &r.currency, r.lines, Utc::now(), business_id))
                 .collect())
         }
-        Err(e) if missing(&e) => till_sales_by_day(friday, token, business_id, since).await,
+        Err(e) if missing(&e) => till_sales_by_day(friday, token, business_id, span).await,
         Err(e) => Err(e),
     }
 }
@@ -147,9 +156,9 @@ struct Paid {
 async fn invoices_paid(
     friday: &FridayClient,
     token: &str,
-    since: DateTime<Utc>,
+    span: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<Vec<CurrencyAmount>, FridayError> {
-    let path = format!("/api/invoicing/reports/payments-received?{}", period(since));
+    let path = format!("/api/invoicing/reports/payments-received?{}", period(span));
     let rows = match friday.get(token, &path).await {
         Err(e) if missing(&e) => return Ok(Vec::new()),
         other => other?,
@@ -161,16 +170,57 @@ async fn invoices_paid(
         .collect())
 }
 
+#[derive(Deserialize)]
+struct InvoicePaid {
+    number: String,
+    #[serde(default)]
+    customer: Option<String>,
+    paid_at: String,
+    currency: String,
+    amount_cents: i64,
+}
+
+/// Each payment on an invoice in `span`, oldest first. An older Friday
+/// without the list gives none (the report keeps the total).
+async fn paid_invoices(
+    friday: &FridayClient,
+    token: &str,
+    span: (DateTime<Utc>, DateTime<Utc>),
+) -> Result<Vec<PaidInvoice>, FridayError> {
+    let path = format!(
+        "/api/invoicing/reports/payments-received/lines?{}",
+        period(span)
+    );
+    let rows = match friday.get(token, &path).await {
+        Err(e) if missing(&e) => return Ok(Vec::new()),
+        other => other?,
+    };
+    let rows: Vec<InvoicePaid> =
+        serde_json::from_value(rows).map_err(|e| unreadable("paid invoices", e))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            Some(PaidInvoice {
+                paid_at: issued(&r.paid_at)?,
+                number: r.number,
+                customer: r.customer.filter(|c| !c.trim().is_empty()),
+                amount: CurrencyAmount::new(r.amount_cents as f64 / 100.0, r.currency.as_str()),
+            })
+        })
+        .collect())
+}
+
 /// Friday before /pos/sales-summary: a day at a time.
 async fn till_sales_by_day(
     friday: &FridayClient,
     token: &str,
     business_id: Uuid,
-    since: DateTime<Utc>,
+    span: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<Vec<BusinessEvent>, FridayError> {
     let mut events = Vec::new();
-    let mut day = since.date_naive();
-    while day <= Utc::now().date_naive() {
+    let mut day = span.0.date_naive();
+    let last = Utc::now().min(span.1).date_naive();
+    while day <= last {
         let rows = friday
             .get(
                 token,
@@ -179,7 +229,7 @@ async fn till_sales_by_day(
             .await?;
         let rows: Vec<TillSale> =
             serde_json::from_value(rows).map_err(|e| unreadable("till sales", e))?;
-        events.extend(sales_from(rows, business_id, since));
+        events.extend(sales_from(rows, business_id, span));
         day = day + Days::new(1);
     }
     Ok(events)
@@ -196,14 +246,18 @@ fn issued(at: &str) -> Option<DateTime<Utc>> {
         })
 }
 
-fn sales_from(rows: Vec<TillSale>, business_id: Uuid, since: DateTime<Utc>) -> Vec<BusinessEvent> {
+fn sales_from(
+    rows: Vec<TillSale>,
+    business_id: Uuid,
+    (since, until): (DateTime<Utc>, DateTime<Utc>),
+) -> Vec<BusinessEvent> {
     let mut out = Vec::new();
     for row in rows {
         let Some(at) = issued(&row.issued_at) else {
             tracing::warn!(at = %row.issued_at, "till sale with an unreadable time, left out of the report");
             continue;
         };
-        if row.status == "paid" && at >= since {
+        if row.status == "paid" && at >= since && at < until {
             out.extend(split(
                 row.total_cents,
                 &row.currency,
@@ -327,7 +381,7 @@ mod tests {
                  "lines": [{"description": "Soda", "quantity": -2.0}]}
             ])),
             Uuid::nil(),
-            since,
+            (since, DateTime::<Utc>::MAX_UTC),
         );
         let got: Vec<(String, f64, i64)> = sales
             .iter()

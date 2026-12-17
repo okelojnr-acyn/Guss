@@ -28,8 +28,8 @@ pub enum Action {
     Record,
     /// Today's report.
     ReportToday,
-    /// Week and month reports.
-    ReportLonger,
+    /// Reports on the whole shop (others: only their own entries).
+    ReportWholeShop,
     /// The recent entries list.
     History,
     /// Void an entry outright (others: a request instead).
@@ -43,7 +43,7 @@ impl Role {
         match action {
             Action::Record | Action::ReportToday | Action::History => true,
             Action::DecideVoids => self >= Role::TeamLeader,
-            Action::ReportLonger | Action::VoidDirectly => self >= Role::Manager,
+            Action::ReportWholeShop | Action::VoidDirectly => self >= Role::Manager,
         }
     }
 
@@ -123,7 +123,7 @@ mod tests {
     fn staff_record_but_do_not_void_or_decide() {
         assert!(Role::Staff.can(Action::Record));
         assert!(Role::Staff.can(Action::ReportToday));
-        assert!(!Role::Staff.can(Action::ReportLonger));
+        assert!(!Role::Staff.can(Action::ReportWholeShop));
         assert!(!Role::Staff.can(Action::VoidDirectly));
         assert!(!Role::Staff.can(Action::DecideVoids));
         assert!(Role::Manager.can(Action::DecideVoids));
@@ -145,7 +145,7 @@ mod tests {
     fn team_leaders_decide_but_do_not_void_directly() {
         assert!(Role::TeamLeader.can(Action::DecideVoids));
         assert!(!Role::TeamLeader.can(Action::VoidDirectly));
-        assert!(!Role::TeamLeader.can(Action::ReportLonger));
+        assert!(!Role::TeamLeader.can(Action::ReportWholeShop));
         assert_eq!(Role::parse("team_leader"), Some(Role::TeamLeader));
         assert_eq!(
             serde_json::to_string(&Role::TeamLeader).unwrap(),

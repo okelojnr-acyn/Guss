@@ -881,21 +881,14 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                 }
             }
             BooksQuestion::Totals { period, about } => {
-                let window = match period.trim().to_lowercase().as_str() {
-                    "week" => TimeWindow::Week,
-                    "month" => TimeWindow::Month,
-                    _ => TimeWindow::Day,
-                };
-                if window != TimeWindow::Day && !actor.role.can(Action::ReportLonger) {
-                    return Ok(texts::longer_reports_not_allowed(language).into());
-                }
+                let window = TimeWindow::parse(period).unwrap_or(TimeWindow::Day);
                 let Some(about) = about.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
                     return self.handle_report_for(actor, window).await;
                 };
-                let since = window.start_in(Utc::now(), &self.business.timezone);
-                let mut events = self.counted_events(actor, since).await?;
+                let span = window.range_in(Utc::now(), &self.business.timezone);
+                let mut events = self.counted_events(actor, span).await?;
                 if let Some((friday, token)) = self.friday_as(actor).await {
-                    match crate::friday_report::till_sales(friday, &token, self.business.id, since)
+                    match crate::friday_report::till_sales(friday, &token, self.business.id, span)
                         .await
                     {
                         Ok(till) => events.extend(till),
@@ -946,9 +939,26 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         Ok(texts::retry_result(number, queued, language))
     }
 
-    pub async fn history(&self, limit: i64) -> Result<String, OrchestratorError> {
+    /// The latest `limit` entries this person may see: the whole shop for
+    /// owners and managers, their own (and their team's) for anyone else.
+    pub async fn history(&self, actor: &Actor, limit: i64) -> Result<String, OrchestratorError> {
         let language = self.business.language.as_str();
-        let entries = self.store.journal(self.business.id, limit).await?;
+        let entries: Vec<JournalEntry> = if actor.role.can(Action::ReportWholeShop) {
+            self.store.journal(self.business.id, limit).await?
+        } else {
+            // shortcut: their entries among the newest 5,000; enough for a person's recent list.
+            self.store
+                .journal(self.business.id, 5000)
+                .await?
+                .into_iter()
+                .filter(|e| {
+                    e.recorded_by_id
+                        .as_deref()
+                        .is_some_and(|by| by == actor.id || actor.team.iter().any(|t| t == by))
+                })
+                .take(usize::try_from(limit).unwrap_or(0))
+                .collect()
+        };
         if entries.is_empty() {
             return Ok(texts::history_empty(language).into());
         }
@@ -962,7 +972,16 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
 
     fn entry_line(&self, e: &JournalEntry) -> String {
         let language = self.business.language.as_str();
-        let mut line = format!("#{} {}", e.number, describe_event(&e.event, language));
+        let when = guss_insights::render::day_and_time(
+            event_time(&e.event),
+            &self.business.timezone,
+            language,
+        );
+        let mut line = format!(
+            "#{} ({when}) {}",
+            e.number,
+            describe_event(&e.event, language)
+        );
         if let Some(who) = &e.recorded_by {
             line.push_str(&format!(" ({who})"));
         }
@@ -1135,23 +1154,22 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
     }
 
     /// The report as this person may see it (plan 12.3): owners and
-    /// managers the whole shop; staff only what they recorded themselves.
+    /// managers the whole shop; staff only what they recorded themselves,
+    /// for any period.
     pub async fn handle_report_for(
         &self,
         actor: &Actor,
         window: TimeWindow,
     ) -> Result<String, OrchestratorError> {
-        if window != TimeWindow::Day && !actor.role.can(Action::ReportLonger) {
-            return Ok(texts::longer_reports_not_allowed(&self.business.language).into());
-        }
-        let since = window.start_in(chrono::Utc::now(), &self.business.timezone);
-        let mut events = self.counted_events(actor, since).await?;
+        let span = window.range_in(chrono::Utc::now(), &self.business.timezone);
+        let mut events = self.counted_events(actor, span).await?;
         let mut low_stock = None;
         let mut invoices_paid = Vec::new();
+        let mut paid_invoices = Vec::new();
         let mut note = String::new();
         // Linked to Friday: the tills, invoices paid and Friday's stock count too (plan 20.2 #5).
         if let Some((friday, token)) = self.friday_as(actor).await {
-            let from = crate::friday_report::read(friday, &token, self.business.id, since).await;
+            let from = crate::friday_report::read(friday, &token, self.business.id, span).await;
             match from.till {
                 Ok(till) => events.extend(till),
                 Err(e) => {
@@ -1160,6 +1178,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                 }
             }
             invoices_paid = from.invoices_paid;
+            paid_invoices = from.paid_invoices;
             low_stock = from.low_stock;
         }
         let from_friday_stock = low_stock.is_some();
@@ -1170,16 +1189,22 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         let mut report =
             compute_report(&events, low_stock, window, &self.business.default_currency);
         add_invoice_payments(&mut report, &invoices_paid);
+        report.paid_invoices = paid_invoices;
         if from_friday_stock {
             // Guss's own stock count is stale once Friday keeps stock.
             report.declining_no_threshold.clear();
         }
-        let title = if actor.role.can(Action::ReportLonger) {
+        let title = if actor.role.can(Action::ReportWholeShop) {
             self.business.name.clone()
         } else {
             format!("{} · {}", self.business.name, actor.name)
         };
-        Ok(render_report(&report, &title, &self.business.language) + &note)
+        Ok(render_report(
+            &report,
+            &title,
+            &self.business.language,
+            &self.business.timezone,
+        ) + &note)
     }
 
     /// Friday and a token to act there as this person, when Guss is
@@ -1190,21 +1215,23 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         Some((friday, token))
     }
 
-    /// Guss's entries a report for this person counts: the whole shop for
-    /// owners and managers, their own (and their team's) for anyone else.
+    /// Guss's entries in `[start, end)` a report for this person counts:
+    /// the whole shop for owners and managers, their own (and their
+    /// team's) for anyone else.
     async fn counted_events(
         &self,
         actor: &Actor,
-        since: DateTime<Utc>,
+        (since, until): (DateTime<Utc>, DateTime<Utc>),
     ) -> Result<Vec<BusinessEvent>, OrchestratorError> {
-        if actor.role.can(Action::ReportLonger) {
-            Ok(self
-                .store
+        let mut events = if actor.role.can(Action::ReportWholeShop) {
+            self.store
                 .list_events_since(self.business.id, since)
-                .await?)
+                .await?
         } else {
-            self.my_events(actor, since).await
-        }
+            self.my_events(actor, since).await?
+        };
+        events.retain(|e| event_time(e) < until);
+        Ok(events)
     }
 
     /// What this person (and a team leader's team) recorded since `since`.
@@ -1245,6 +1272,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             &report,
             &self.business.name,
             &self.business.language,
+            &self.business.timezone,
         ))
     }
 
@@ -1928,13 +1956,21 @@ mod tests {
                 {"currency": "KES", "total_cents": 300000,
                  "lines": [{"description": "Yoghurt", "quantity": 3.0, "total_cents": 300000}]}
             ])))
-            .expect(1)
+            .expect(2) // one request per report: the owner's and Joe's
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/invoicing/reports/payments-received"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {"currency": "KES", "total_cents": 50000}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/invoicing/reports/payments-received/lines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"number": "INV-0007", "customer": "Acme Ltd", "paid_at": Utc::now().to_rfc3339(),
+                 "currency": "KES", "amount_cents": 50000}
             ])))
             .mount(&server)
             .await;
@@ -1972,15 +2008,36 @@ mod tests {
         let boss = Actor::new("telegram:5", "Boss", guss_core::people::Role::Owner);
         let report = o.handle_report_for(&boss, TimeWindow::Month).await.unwrap();
         assert!(
-            report.contains("Revenue was 3500.00 KES (including 500.00 KES paid on invoices)"),
+            report.contains(
+                "Sales: 3500.00 KES
+  Paid on invoices: 500.00 KES
+"
+            ),
             "{report}"
         );
+        assert!(
+            report.contains(
+                "Invoices paid
+- INV-0007, Acme Ltd, "
+            ),
+            "{report}"
+        );
+        assert!(report.contains(": 500.00 KES"), "{report}");
+        // Staff get the month too, but only what they recorded.
         let staff = Actor::new("telegram:6", "Joe", guss_core::people::Role::Staff);
-        let refused = o
+        let mine = o
             .handle_report_for(&staff, TimeWindow::Month)
             .await
             .unwrap();
-        assert!(!refused.contains("Revenue"), "{refused}");
+        assert!(
+            mine.starts_with(
+                "Report: Duka · Joe
+This month: 1 "
+            ),
+            "{mine}"
+        );
+        // The figures are Friday's to narrow (it scopes staff to their own
+        // sales); this fake Friday answers everyone the same.
     }
 
     #[tokio::test]
@@ -2036,9 +2093,9 @@ mod tests {
         )));
         let boss = Actor::new("telegram:5", "Boss", guss_core::people::Role::Owner);
         let report = o.handle_report_for(&boss, TimeWindow::Day).await.unwrap();
-        assert!(report.contains("Revenue was 5000.00 KES"), "{report}");
+        assert!(report.contains("Sales: 5000.00 KES"), "{report}");
         assert!(
-            report.contains("Yoghurt (2.0 left, reorder at 5.0)"),
+            report.contains("- Yoghurt: 2 left, reorder at 5"),
             "{report}"
         );
         assert!(!report.contains("Rice"), "{report}");
@@ -2503,7 +2560,7 @@ mod tests {
         let journal = o.store.journal(o.business.id, 10).await.unwrap();
         assert_eq!(journal.len(), 1, "but the entry is kept");
         assert_eq!(journal[0].voided.as_ref().unwrap().reason, "undone");
-        let history = o.history(10).await.unwrap();
+        let history = o.history(&Actor::owner("telegram"), 10).await.unwrap();
         assert!(
             history.contains("[VOIDED by telegram: undone]"),
             "{history}"
@@ -2518,7 +2575,12 @@ mod tests {
         let joe = person("joe", Role::Manager);
         record_as(&o, &mary).await;
         let entry = o.store.journal(o.business.id, 1).await.unwrap()[0].number;
-        assert!(o.history(5).await.unwrap().contains("(mary)"));
+        assert!(o.history(&joe, 5).await.unwrap().contains("(mary)"));
+        let bob = person("bob", Role::Staff);
+        assert!(
+            !o.history(&bob, 5).await.unwrap().contains("(mary)"),
+            "staff see only their own entries"
+        );
 
         let asked = o.void_entry(&mary, entry, "recorded twice").await.unwrap();
         assert!(
@@ -2757,15 +2819,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, "transport today: paid 500.00 KES (1 entries).");
-        // Staff get today's figures only.
+        // Staff get any period, of their own entries.
         let reply = o
             .handle_message_as(&mary, "c", SourceChannel::Telegram, "how was the week?")
             .await
             .unwrap();
-        assert!(
-            reply.starts_with("Week and month reports are for the owner"),
-            "{reply}"
-        );
+        assert!(reply.contains("This week: "), "{reply}");
         let reply = o
             .handle_message_as(&boss, "c", SourceChannel::Telegram, "bread left?")
             .await
@@ -2983,7 +3042,7 @@ mod tests {
         assert!(when < today && when >= today - Duration::days(1), "{when}");
         // Not in today's figures.
         let report = o.handle_report(TimeWindow::Day).await.unwrap();
-        assert!(report.contains("Revenue was 0.00 KES"), "{report}");
+        assert!(report.contains("Sales: 0.00 KES"), "{report}");
     }
 
     #[tokio::test]

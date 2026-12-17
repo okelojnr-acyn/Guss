@@ -31,11 +31,7 @@ async fn speak_reply(tts: &dyn Tts, reply: &str, output: &mut impl Write) {
 }
 
 fn parse_report_window(rest: &str) -> TimeWindow {
-    match rest.trim().to_lowercase().as_str() {
-        "week" => TimeWindow::Week,
-        "month" => TimeWindow::Month,
-        _ => TimeWindow::Day,
-    }
+    TimeWindow::parse(rest).unwrap_or(TimeWindow::Day)
 }
 
 /// Runs the CLI channel's REPL loop over any Read/Write pair, so the same
@@ -193,7 +189,10 @@ mod tests {
         );
         assert!(text.contains("Reply \"no\" within 5 minutes to undo"));
         assert!(
-            text.contains("Best sellers by quantity: rice"),
+            text.contains(
+                "Best sellers
+- rice: 3 sold"
+            ),
             "expected report to mention rice, got:\n{text}"
         );
         assert!(

@@ -236,9 +236,9 @@ pub mod say {
 
     pub fn paid(total: &str, language: &str) -> String {
         match lang(language) {
-            Lang::Id => format!("✅ Dibayar lewat M-Pesa: {total}."),
-            Lang::Sw => format!("✅ Imelipwa kwa M-Pesa: {total}."),
-            Lang::En => format!("✅ Paid by M-Pesa: {total}."),
+            Lang::Id => format!("Dibayar lewat M-Pesa: {total}."),
+            Lang::Sw => format!("Imelipwa kwa M-Pesa: {total}."),
+            Lang::En => format!("Paid by M-Pesa: {total}."),
         }
     }
 
