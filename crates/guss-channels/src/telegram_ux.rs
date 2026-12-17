@@ -137,15 +137,12 @@ pub fn parse_command(text: &str) -> Option<Command> {
     })
 }
 
-/// "today"/"week"/"month" (and Indonesian, Swahili) -> report window; None = today.
+/// "/report", "/report month", "/report last month" (and Indonesian,
+/// Swahili) -> report window; no word = today.
 pub fn report_window(arg: Option<&str>) -> Option<guss_core::store::TimeWindow> {
-    use guss_core::store::TimeWindow;
-    let arg = arg.map(str::to_lowercase);
-    match arg.as_deref() {
-        None | Some("today" | "day" | "hari" | "hariini" | "leo") => Some(TimeWindow::Day),
-        Some("week" | "minggu" | "wiki") => Some(TimeWindow::Week),
-        Some("month" | "bulan" | "mwezi") => Some(TimeWindow::Month),
-        Some(_) => None,
+    match arg.map(str::trim).filter(|a| !a.is_empty()) {
+        None => Some(guss_core::store::TimeWindow::Day),
+        Some(word) => guss_core::store::TimeWindow::parse(word),
     }
 }
 
@@ -367,7 +364,7 @@ pub fn help(language: &str) -> String {
          • bayar 500 untuk transport\n\
          • stok masuk 20 soda\n\n\
          Saya akan mengonfirmasi yang saya catat. Salah? Balas \"batal\" atau /undo dalam 5 menit.\n\n\
-         /report menampilkan penjualan hari ini (/report minggu, /report bulan).\n\n\
+         /report menampilkan penjualan hari ini (/report minggu, /report bulan, /report bulan lalu, /report 3 bulan).\n\n\
          /history menampilkan catatan terakhir dengan nomornya. Catatan yang salah setelah 5 menit: \
          /void 12 alasannya. Tidak ada yang dihapus; pemilik atau manajer menyetujui.\n\n\
          /paylink Budi memberi tautan Paystack untuk utang Budi, untuk diteruskan. \
@@ -379,7 +376,7 @@ pub fn help(language: &str) -> String {
          • nimelipa 500 nauli\n\
          • soda 20 zimeingia\n\n\
          Nitathibitisha nilichorekodi. Kosa? Jibu \"hapana\" au /undo ndani ya dakika 5.\n\n\
-         /report inaonyesha mauzo ya leo (/report wiki, /report mwezi).\n\n\
+         /report inaonyesha mauzo ya leo (/report wiki, /report mwezi, /report mwezi uliopita, /report miezi 3).\n\n\
          /history inaonyesha rekodi za mwisho na nambari zake. Rekodi yenye kosa baada ya dakika 5: \
          /void 12 sababu. Hakuna kinachofutwa kabisa; mwenye duka au meneja anaidhinisha.\n\n\
          /paylink Juma inakupa kiungo cha Paystack cha deni la Juma, umtumie. \
@@ -391,7 +388,7 @@ pub fn help(language: &str) -> String {
          • paid 500 for transport\n\
          • restocked 20 sodas\n\n\
          I'll confirm what I recorded. A mistake? Reply \"no\" or /undo within 5 minutes.\n\n\
-         /report shows today's sales (/report week, /report month).\n\n\
+         /report shows today's sales (/report week, /report month, /report last month, /report 3 months).\n\n\
          /history lists the latest entries with their numbers. A wrong entry after 5 minutes: \
          /void 12 the reason. Nothing is deleted; the owner or a manager approves.\n\n\
          /paylink John gives a Paystack link for what John owes, to forward to him. \
@@ -454,11 +451,14 @@ pub fn unknown_command(language: &str) -> String {
 
 pub fn bad_report_window(language: &str) -> String {
     if is_id(language) {
-        "Pakai /report, /report minggu, atau /report bulan.".to_string()
+        "Pakai /report, /report minggu, /report bulan, /report bulan lalu atau /report 3 bulan."
+            .to_string()
     } else if is_sw(language) {
-        "Tumia /report, /report wiki, au /report mwezi.".to_string()
+        "Tumia /report, /report wiki, /report mwezi, /report mwezi uliopita au /report miezi 3."
+            .to_string()
     } else {
-        "Use /report, /report week or /report month.".to_string()
+        "Use /report, /report week, /report month, /report last month or /report 3 months."
+            .to_string()
     }
 }
 

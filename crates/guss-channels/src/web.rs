@@ -370,11 +370,11 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
-    let window = match q.window.as_deref().unwrap_or("day") {
-        "day" => TimeWindow::Day,
-        "week" => TimeWindow::Week,
-        "month" => TimeWindow::Month,
-        _ => return error(StatusCode::BAD_REQUEST, "window must be day, week or month"),
+    let Some(window) = TimeWindow::parse(q.window.as_deref().unwrap_or("day")) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "window must be day, week, month, quarter, last_week or last_month",
+        );
     };
     let actor = match (q.actor_id, q.actor_role) {
         (Some(id), Some(role)) => {

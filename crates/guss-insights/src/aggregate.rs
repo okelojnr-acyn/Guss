@@ -69,6 +69,17 @@ pub struct ReportData {
     /// Paid on invoices outside the shop (Friday Invoicing), in the
     /// business currency; already inside `totals.revenue`.
     pub invoices_paid: Option<CurrencyAmount>,
+    /// Each invoice paid in the window, when Friday lists them.
+    pub paid_invoices: Vec<PaidInvoice>,
+}
+
+/// One payment on an invoice (Friday Invoicing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaidInvoice {
+    pub number: String,
+    pub customer: Option<String>,
+    pub paid_at: chrono::DateTime<chrono::Utc>,
+    pub amount: CurrencyAmount,
 }
 
 /// `timezone` is the shop's (e.g. "Africa/Nairobi"): "today" is its
@@ -80,8 +91,9 @@ pub async fn build_report<S: Store + ?Sized>(
     currency: &str,
     timezone: &str,
 ) -> Result<ReportData, StoreError> {
-    let since = window.start_in(chrono::Utc::now(), timezone);
-    let events = store.list_events_since(business_id, since).await?;
+    let (since, until) = window.range_in(chrono::Utc::now(), timezone);
+    let mut events = store.list_events_since(business_id, since).await?;
+    events.retain(|e| e.occurred_at() < until);
     let low_stock = store.low_stock_items(business_id).await?;
     Ok(compute_report(&events, low_stock, window, currency))
 }
@@ -320,6 +332,7 @@ pub fn compute_report(
         recurring_revenue,
         recurring_expenses,
         invoices_paid: None,
+        paid_invoices: Vec::new(),
     }
 }
 

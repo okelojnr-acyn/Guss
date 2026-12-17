@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -16,41 +16,87 @@ pub enum StoreError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeWindow {
+    /// Today, from the shop's midnight.
     Day,
+    /// This week so far, from Monday.
     Week,
+    /// This month so far, from the 1st.
     Month,
+    /// This month and the two before it.
+    Quarter,
+    /// Last week, Monday to Sunday (the Monday report).
+    LastWeek,
+    /// Last month, 1st to last day (the report on the 1st).
+    LastMonth,
 }
 
 impl TimeWindow {
-    /// Rolling start (the last 24 h, 7 or 30 days), in UTC.
+    /// A period as people say it, in English, Indonesian or Swahili:
+    /// "month", "this month", "last month", "3 months", "bulan lalu",
+    /// "mwezi huu". None for anything else.
+    pub fn parse(word: &str) -> Option<TimeWindow> {
+        let w: String = word
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        Some(match w.as_str() {
+            "today" | "day" | "hari" | "hariini" | "leo" => TimeWindow::Day,
+            "week" | "thisweek" | "minggu" | "mingguini" | "wiki" | "wikihii" => TimeWindow::Week,
+            "month" | "thismonth" | "bulan" | "bulanini" | "mwezi" | "mwezihuu" => {
+                TimeWindow::Month
+            }
+            "quarter" | "3months" | "threemonths" | "last3months" | "3bulan" | "miezi3"
+            | "miezimitatu" => TimeWindow::Quarter,
+            "lastweek" | "minggulalu" | "wikiiliyopita" => TimeWindow::LastWeek,
+            "lastmonth" | "bulanlalu" | "mweziuliopita" => TimeWindow::LastMonth,
+            _ => return None,
+        })
+    }
+
+    /// Rolling start in UTC (store tests and `list_events`).
     pub fn start(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.range_in(now, "UTC").0
+    }
+
+    /// Start in the shop's own calendar. An unknown time zone counts as UTC.
+    pub fn start_in(self, now: DateTime<Utc>, timezone: &str) -> DateTime<Utc> {
+        self.range_in(now, timezone).0
+    }
+
+    /// The first and last day the window covers, in the shop's calendar.
+    pub fn days_in(self, now: DateTime<Utc>, timezone: &str) -> (NaiveDate, NaiveDate) {
+        use chrono::{Datelike, Days, Months};
+        let tz: chrono_tz::Tz = timezone.trim().parse().unwrap_or(chrono_tz::UTC);
+        let today = now.with_timezone(&tz).date_naive();
+        let monday = today - Days::new(u64::from(today.weekday().num_days_from_monday()));
+        let first = today.with_day(1).expect("the 1st exists");
         match self {
-            TimeWindow::Day => now - chrono::Duration::days(1),
-            TimeWindow::Week => now - chrono::Duration::days(7),
-            TimeWindow::Month => now - chrono::Duration::days(30),
+            TimeWindow::Day => (today, today),
+            TimeWindow::Week => (monday, today),
+            TimeWindow::Month => (first, today),
+            TimeWindow::Quarter => (first - Months::new(2), today),
+            TimeWindow::LastWeek => (monday - Days::new(7), monday - Days::new(1)),
+            TimeWindow::LastMonth => (first - Months::new(1), first - Days::new(1)),
         }
     }
 
-    /// Start in the shop's own calendar: "today" begins at local midnight,
-    /// "week" is today and the 6 days before, "month" today and the 29
-    /// before. An unknown time zone name counts as UTC.
-    pub fn start_in(self, now: DateTime<Utc>, timezone: &str) -> DateTime<Utc> {
+    /// `[start, end)` in UTC: from the first day's midnight to the midnight
+    /// after the last day (later than now for windows that run to today).
+    pub fn range_in(self, now: DateTime<Utc>, timezone: &str) -> (DateTime<Utc>, DateTime<Utc>) {
         use chrono::{Days, TimeZone};
         let tz: chrono_tz::Tz = timezone.trim().parse().unwrap_or(chrono_tz::UTC);
-        let today = now.with_timezone(&tz).date_naive();
-        let back = match self {
-            TimeWindow::Day => 0,
-            TimeWindow::Week => 6,
-            TimeWindow::Month => 29,
+        let midnight = |day: NaiveDate| {
+            let m = day.and_hms_opt(0, 0, 0).expect("midnight exists");
+            // Where midnight doesn't exist or happens twice (DST), take the
+            // earliest instant that day.
+            tz.from_local_datetime(&m)
+                .earliest()
+                .unwrap_or_else(|| tz.from_utc_datetime(&m))
+                .with_timezone(&Utc)
         };
-        let first_day = today.checked_sub_days(Days::new(back)).unwrap_or(today);
-        let midnight = first_day.and_hms_opt(0, 0, 0).expect("midnight exists");
-        // Where midnight doesn't exist or happens twice (DST), take the
-        // earliest instant that day.
-        tz.from_local_datetime(&midnight)
-            .earliest()
-            .unwrap_or_else(|| tz.from_utc_datetime(&midnight))
-            .with_timezone(&Utc)
+        let (first, last) = self.days_in(now, timezone);
+        (midnight(first), midnight(last + Days::new(1)))
     }
 }
 
@@ -78,6 +124,56 @@ mod window_tests {
         assert_eq!(
             TimeWindow::Day.start_in(now, "Not/AZone"),
             Utc.with_ymd_and_hms(2026, 11, 14, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn periods_parse_in_each_language() {
+        assert_eq!(TimeWindow::parse("Last month"), Some(TimeWindow::LastMonth));
+        assert_eq!(TimeWindow::parse("last_month"), Some(TimeWindow::LastMonth));
+        assert_eq!(TimeWindow::parse("3 months"), Some(TimeWindow::Quarter));
+        assert_eq!(TimeWindow::parse("mwezi huu"), Some(TimeWindow::Month));
+        assert_eq!(TimeWindow::parse("bulan lalu"), Some(TimeWindow::LastMonth));
+        assert_eq!(TimeWindow::parse("leo"), Some(TimeWindow::Day));
+        assert_eq!(TimeWindow::parse("year"), None);
+    }
+
+    #[test]
+    fn month_is_this_month_and_last_month_is_the_one_before() {
+        // 17 Dec 2026, 10:00 in Nairobi.
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 7, 0, 0).unwrap();
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let tz = "Africa/Nairobi";
+        assert_eq!(
+            TimeWindow::Month.days_in(now, tz),
+            (d(2026, 12, 1), d(2026, 12, 17))
+        );
+        assert_eq!(
+            TimeWindow::Week.days_in(now, tz),
+            (d(2026, 12, 14), d(2026, 12, 17))
+        );
+        assert_eq!(
+            TimeWindow::Quarter.days_in(now, tz),
+            (d(2026, 10, 1), d(2026, 12, 17))
+        );
+        assert_eq!(
+            TimeWindow::LastMonth.days_in(now, tz),
+            (d(2026, 11, 1), d(2026, 11, 30))
+        );
+        assert_eq!(
+            TimeWindow::LastWeek.days_in(now, tz),
+            (d(2026, 12, 7), d(2026, 12, 13))
+        );
+        // Last month ends at the shop's midnight on the 1st.
+        assert_eq!(
+            TimeWindow::LastMonth.range_in(now, tz).1,
+            Utc.with_ymd_and_hms(2026, 11, 30, 21, 0, 0).unwrap()
+        );
+        // January: last month is December of the year before.
+        let jan = Utc.with_ymd_and_hms(2027, 1, 1, 9, 0, 0).unwrap();
+        assert_eq!(
+            TimeWindow::LastMonth.days_in(jan, "UTC"),
+            (d(2026, 12, 1), d(2026, 12, 31))
         );
     }
 }

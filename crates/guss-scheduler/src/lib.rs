@@ -59,8 +59,9 @@ pub async fn start(
         .map_err(|e| SchedulerError::Scheduler(e.to_string()))?;
     for (cron, window) in [
         (&schedule.daily_cron, TimeWindow::Day),
-        (&schedule.weekly_cron, TimeWindow::Week),
-        (&schedule.monthly_cron, TimeWindow::Month),
+        // Sent on Monday and on the 1st: the whole week and month just ended.
+        (&schedule.weekly_cron, TimeWindow::LastWeek),
+        (&schedule.monthly_cron, TimeWindow::LastMonth),
     ] {
         add_job(&scheduler, cron, window, source.clone(), sink.clone()).await?;
     }

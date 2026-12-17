@@ -36,7 +36,7 @@ Which event:
 - Bought something for the shop's or staff's OWN use (uniforms, shirts for staff, cleaning supplies, tea, tools), and rent, transport, delivery, fuel, electricity, water, fees, M-Pesa charges, wages, subscriptions -> expense.
 - Stock spoiled, broken, stolen, given away -> stock_update with a negative delta, no cost.
 - Greetings, thanks, "ok", emojis -> no events and no question: {"events": [], "question": null}.
-- QUESTIONS about the books -> no events, and set question: "how many tshirts are left?" -> {"kind": "stock_left", "item_name": "tshirt"}; "how much did I sell today?" -> {"kind": "totals", "period": "today", "about": null}; "what did I spend on transport this week?" -> {"kind": "totals", "period": "week", "about": "transport"}. Period is "today", "week" or "month".
+- QUESTIONS about the books -> no events, and set question: "how many tshirts are left?" -> {"kind": "stock_left", "item_name": "tshirt"}; "how much did I sell today?" -> {"kind": "totals", "period": "today", "about": null}; "what did I spend on transport this week?" -> {"kind": "totals", "period": "week", "about": "transport"}. Period is "today", "week" (this week), "month" (this month), "last_week", "last_month" or "3_months" (the last 3 months): "what did we make this month?" -> "month"; "last month's sales" -> "last_month".
 - note: only real business information without money or stock ("slow day, rain").
 
 Numbers:
@@ -85,7 +85,7 @@ Jenis kejadian:
 - Membeli untuk KEPERLUAN toko atau staf sendiri (seragam, kaos staf, alat kebersihan, teh, peralatan), juga sewa, transport, ongkir, bensin, listrik, air, biaya admin, gaji, langganan -> expense.
 - Stok rusak, basi, hilang, diberikan gratis -> stock_update dengan delta negatif, tanpa harga.
 - Salam, terima kasih, "ok", emoji -> tidak ada kejadian dan tidak ada pertanyaan: {"events": [], "question": null}.
-- PERTANYAAN tentang pembukuan -> tidak ada kejadian, isi question: "sisa kaos berapa?" -> {"kind": "stock_left", "item_name": "kaos"}; "hari ini terjual berapa?" -> {"kind": "totals", "period": "today", "about": null}; "minggu ini habis berapa untuk bensin?" -> {"kind": "totals", "period": "week", "about": "bensin"}. Period: "today", "week" atau "month".
+- PERTANYAAN tentang pembukuan -> tidak ada kejadian, isi question: "sisa kaos berapa?" -> {"kind": "stock_left", "item_name": "kaos"}; "hari ini terjual berapa?" -> {"kind": "totals", "period": "today", "about": null}; "minggu ini habis berapa untuk bensin?" -> {"kind": "totals", "period": "week", "about": "bensin"}. Period: "today", "week" (minggu ini), "month" (bulan ini), "last_week" (minggu lalu), "last_month" (bulan lalu) atau "3_months" (3 bulan terakhir).
 - note: hanya informasi bisnis tanpa uang atau stok ("hari ini sepi, hujan").
 
 Angka:
