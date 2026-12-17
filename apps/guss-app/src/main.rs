@@ -386,6 +386,13 @@ async fn main() {
                 );
                 std::process::exit(1);
             };
+            if app_secret.trim().is_empty() || verify_token.trim().is_empty() {
+                eprintln!(
+                    "GUSS_CHANNEL__WHATSAPP_APP_SECRET and _VERIFY_TOKEN must not be empty: \
+                     with an empty secret anyone could send Guss fake messages."
+                );
+                std::process::exit(1);
+            }
             let wa_config = guss_channels::whatsapp::WhatsAppConfig {
                 verify_token: verify_token.clone(),
                 access_token: access_token.clone(),

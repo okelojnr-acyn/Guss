@@ -102,6 +102,10 @@ async fn verify_webhook<P: LlmProvider, S: Store>(
 }
 
 fn signature_valid(app_secret: &str, signature_header: Option<&str>, raw_body: &[u8]) -> bool {
+    // An empty key is public: anyone could sign a forged webhook with it.
+    if app_secret.trim().is_empty() {
+        return false;
+    }
     let Some(header) = signature_header else {
         return false;
     };
@@ -494,6 +498,18 @@ mod tests {
         let header = format!("sha256={sig}");
 
         assert!(!signature_valid("wrong-secret", Some(&header), body));
+    }
+
+    #[test]
+    fn signature_check_rejects_empty_secret() {
+        // Anyone can compute an HMAC with an empty key, so it must never verify.
+        let body = b"{\"hello\":\"world\"}";
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"").unwrap();
+        mac.update(body);
+        let header = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+        assert!(!signature_valid("", Some(&header), body));
+        assert!(!signature_valid("  ", Some(&header), body));
     }
 
     #[test]
