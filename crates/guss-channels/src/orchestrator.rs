@@ -1601,10 +1601,10 @@ fn english_plural(unit: &str) -> String {
     if ["x", "z", "ch", "sh"].iter().any(|e| u.ends_with(e)) {
         return format!("{unit}es");
     }
-    if let Some(stem) = unit.strip_suffix('y') {
-        if !stem.ends_with(vowel) {
-            return format!("{stem}ies");
-        }
+    if let Some(stem) = unit.strip_suffix('y')
+        && !stem.ends_with(vowel)
+    {
+        return format!("{stem}ies");
     }
     format!("{unit}s")
 }
