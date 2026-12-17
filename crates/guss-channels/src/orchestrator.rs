@@ -1402,7 +1402,13 @@ fn credit_label(s: &Sale, language: &str) -> String {
 fn describe_event(event: &BusinessEvent, language: &str) -> String {
     match event {
         BusinessEvent::Sale(s) if s.quantity < 0.0 => {
-            let what = quantity_text(-s.quantity, s.unit.as_deref(), s.unit_factor, &s.item_name);
+            let what = quantity_text(
+                -s.quantity,
+                s.unit.as_deref(),
+                s.unit_factor,
+                &s.item_name,
+                language,
+            );
             match language {
                 "id" => format!(
                     "Dikembalikan: {what} seharga {} = {}",
@@ -1423,7 +1429,13 @@ fn describe_event(event: &BusinessEvent, language: &str) -> String {
         }
         BusinessEvent::Sale(s) => {
             let total = s.total();
-            let what = quantity_text(s.quantity, s.unit.as_deref(), s.unit_factor, &s.item_name);
+            let what = quantity_text(
+                s.quantity,
+                s.unit.as_deref(),
+                s.unit_factor,
+                &s.item_name,
+                language,
+            );
             match language {
                 "id" => format!(
                     "Terjual: {what} seharga {} = {}{}{}",
@@ -1554,16 +1566,47 @@ fn owed_by_customer(events: &[BusinessEvent]) -> Vec<(String, CurrencyAmount)> {
     out
 }
 
-/// "3 rice", "2 crate soda (= 48)": the base-unit count only when a
-/// conversion happened, so the owner can check it.
-fn quantity_text(quantity: f64, unit: Option<&str>, factor: f64, item: &str) -> String {
+/// "3 rice", "2 crates of soda (= 48)": the base-unit count only when a
+/// conversion happened, so the owner can check it. English reads "8 bags
+/// of rice"; id and sw keep "8 bag rice" (their grammar differs).
+fn quantity_text(
+    quantity: f64,
+    unit: Option<&str>,
+    factor: f64,
+    item: &str,
+    language: &str,
+) -> String {
+    let unit = unit.map(|u| match language {
+        "id" | "sw" => format!("{u} {item}"),
+        _ if (quantity - 1.0).abs() > f64::EPSILON => format!("{} of {item}", english_plural(u)),
+        _ => format!("{u} of {item}"),
+    });
     match unit {
         Some(u) if (factor - 1.0).abs() > f64::EPSILON => {
-            format!("{quantity} {u} {item} (= {})", quantity * factor)
+            format!("{quantity} {u} (= {})", quantity * factor)
         }
-        Some(u) => format!("{quantity} {u} {item}"),
+        Some(u) => format!("{quantity} {u}"),
         None => format!("{quantity} {item}"),
     }
+}
+
+/// "bag" -> "bags", "box" -> "boxes", "tray" -> "trays", "family" -> "families".
+/// Abbreviations (no vowel: kg, ml, pcs, ltr) and words already ending in s stay.
+fn english_plural(unit: &str) -> String {
+    let u = unit.to_lowercase();
+    let vowel = |c: char| "aeiou".contains(c);
+    if !u.chars().any(vowel) || u.ends_with('s') {
+        return unit.to_string();
+    }
+    if ["x", "z", "ch", "sh"].iter().any(|e| u.ends_with(e)) {
+        return format!("{unit}es");
+    }
+    if let Some(stem) = unit.strip_suffix('y') {
+        if !stem.ends_with(vowel) {
+            return format!("{stem}ies");
+        }
+    }
+    format!("{unit}s")
 }
 
 fn unit_dropped_note(item: &str, language: &str) -> String {
@@ -1910,6 +1953,35 @@ mod tests {
     use async_trait::async_trait;
     use guss_llm::{JsonCompletionRequest, LlmError};
     use guss_store::SqliteStore;
+
+    #[test]
+    fn quantity_text_reads_as_english() {
+        assert_eq!(
+            quantity_text(8.0, Some("bag"), 1.0, "rice", "en"),
+            "8 bags of rice"
+        );
+        assert_eq!(
+            quantity_text(1.0, Some("bag"), 1.0, "rice", "en"),
+            "1 bag of rice"
+        );
+        assert_eq!(
+            quantity_text(2.0, Some("kg"), 1.0, "sugar", "en"),
+            "2 kg of sugar"
+        );
+        assert_eq!(
+            quantity_text(3.0, Some("box"), 10.0, "pens", "en"),
+            "3 boxes of pens (= 30)"
+        );
+        assert_eq!(
+            quantity_text(2.0, Some("tray"), 1.0, "eggs", "en"),
+            "2 trays of eggs"
+        );
+        assert_eq!(quantity_text(3.0, None, 1.0, "rice", "en"), "3 rice");
+        assert_eq!(
+            quantity_text(8.0, Some("bag"), 1.0, "rice", "sw"),
+            "8 bag rice"
+        );
+    }
     use serde_json::{Value, json};
 
     /// Answers every extraction with the same events.
@@ -2498,7 +2570,7 @@ This month: 1 "
 
         let reply = say("24").await.unwrap();
         assert!(
-            reply.starts_with("Sold: 2 crate soda (= 48) at 1200.00 KES = 2400.00 KES"),
+            reply.starts_with("Sold: 2 crates of soda (= 48) at 1200.00 KES = 2400.00 KES"),
             "{reply}"
         );
         assert_eq!(
@@ -2508,7 +2580,10 @@ This month: 1 "
 
         // Known now: no question the second time.
         let reply = say("sold 2 crates of soda at 1200").await.unwrap();
-        assert!(reply.starts_with("Sold: 2 crate soda (= 48)"), "{reply}");
+        assert!(
+            reply.starts_with("Sold: 2 crates of soda (= 48)"),
+            "{reply}"
+        );
         let items = store.list_items(business.id).await.unwrap();
         assert_eq!(items[0].name, "soda");
         assert_eq!(items[0].base_unit.as_deref(), Some("bottle"));
