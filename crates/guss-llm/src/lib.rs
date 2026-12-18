@@ -71,6 +71,25 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
+/// A provider's error body, short and without what the model generated
+/// (Groq's `failed_generation` holds the shop's data): it ends up in logs.
+fn error_summary(body: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let text = match parsed.as_ref().map(|v| &v["error"]) {
+        Some(e) if e.is_object() => {
+            let field = |k: &str| e[k].as_str().unwrap_or_default().to_string();
+            format!("{} {} {}", field("type"), field("code"), field("message"))
+        }
+        _ => body.to_string(),
+    };
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect()
+}
+
 fn usage_of(body: &Value) -> Usage {
     let n = |k: &str| body["usage"][k].as_u64().unwrap_or(0);
     Usage {
@@ -204,7 +223,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let mut response = self.send(&url, &req, &schema, true).await?;
         if response.status() == reqwest::StatusCode::BAD_REQUEST {
-            let text = response.text().await.unwrap_or_default();
+            let text = error_summary(&response.text().await.unwrap_or_default());
             // Providers differ in which JSON Schema keywords strict mode
             // accepts; rather than failing every message, retry once with
             // the schema as guidance only (the caller still validates and
@@ -218,7 +237,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = error_summary(&response.text().await.unwrap_or_default());
             return Err(LlmError::Request(format!("HTTP {status}: {text}")));
         }
 
@@ -330,6 +349,24 @@ mod tests {
             }
         );
         assert_eq!(provider.model(), "m1");
+    }
+
+    #[test]
+    fn provider_errors_keep_the_reason_not_the_generation() {
+        let groq = r#"{"error":{"message":"Failed to generate JSON. Please adjust your prompt.","type":"invalid_request_error","code":"json_validate_failed","failed_generation":"{\"credit_to\": \"John 0712345678\"}"}}"#;
+        let s = error_summary(groq);
+        assert!(
+            s.contains("json_validate_failed") && s.contains("Failed to generate JSON"),
+            "{s}"
+        );
+        assert!(!s.contains("0712345678"), "{s}");
+        assert!(error_summary(&"x".repeat(500)).len() == 200);
+        assert!(
+            error_summary(
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}"#
+            )
+            .contains("rate_limit")
+        );
     }
 
     #[tokio::test]

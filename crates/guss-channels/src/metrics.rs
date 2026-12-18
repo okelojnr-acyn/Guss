@@ -15,6 +15,8 @@ pub struct Trace {
     pub outcome: &'static str,
     pub usage: Usage,
     pub calls: u32,
+    /// Flagged by the injection rules (strict mode).
+    pub injection: bool,
 }
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ struct Totals {
     completion_tokens: u64,
     llm_calls: u64,
     latency_ms: u64,
+    injections: u64,
 }
 
 #[derive(Default)]
@@ -41,6 +44,7 @@ impl Metrics {
             tokens_in = trace.usage.prompt_tokens,
             tokens_out = trace.usage.completion_tokens,
             calls = trace.calls,
+            injection = trace.injection,
             latency_ms,
             "message"
         );
@@ -52,6 +56,7 @@ impl Metrics {
         t.completion_tokens += trace.usage.completion_tokens;
         t.llm_calls += u64::from(trace.calls);
         t.latency_ms += latency_ms;
+        t.injections += u64::from(trace.injection);
     }
 
     /// Prometheus text format.
@@ -69,6 +74,7 @@ impl Metrics {
             ("guss_llm_completion_tokens_total", t.completion_tokens),
             ("guss_llm_calls_total", t.llm_calls),
             ("guss_message_latency_ms_total", t.latency_ms),
+            ("guss_injection_flagged_total", t.injections),
         ] {
             let _ = writeln!(out, "# TYPE {name} counter\n{name} {v}");
         }
@@ -91,6 +97,7 @@ mod tests {
                 completion_tokens: 50,
             },
             calls: 2,
+            injection: true,
         };
         m.record("staff", "m1", &model, 700);
         m.record("staff", "m1", &model, 300);
@@ -117,5 +124,6 @@ mod tests {
         assert!(text.contains("guss_llm_completion_tokens_total 100"));
         assert!(text.contains("guss_llm_calls_total 4"));
         assert!(text.contains("guss_message_latency_ms_total 1001"));
+        assert!(text.contains("guss_injection_flagged_total 2"));
     }
 }
