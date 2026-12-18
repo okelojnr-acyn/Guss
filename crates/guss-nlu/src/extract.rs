@@ -276,8 +276,11 @@ impl<P: LlmProvider> Nlu<P> {
         system: &str,
         text: &str,
     ) -> Result<(ExtractedEvents, Usage, u32), NluError> {
-        let schema_value = serde_json::to_value(schemars::schema_for!(ExtractedEvents))
+        let mut schema_value = serde_json::to_value(schemars::schema_for!(ExtractedEvents))
             .expect("ExtractedEvents schema always serializes");
+        // The prompt carries the rules; the field descriptions repeated them
+        // at ~half of every request's tokens (docs/EVALS.md).
+        drop_descriptions(&mut schema_value);
         let (masked, pii) = crate::guard::mask(text);
         let text = masked.as_str();
         let mut user_prompt = text.to_string();
@@ -319,6 +322,20 @@ impl<P: LlmProvider> Nlu<P> {
         }
 
         unreachable!("loop always returns within max_retries + 1 iterations")
+    }
+}
+
+fn drop_descriptions(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            // A string is a doc text; an object is Expense's own `description` field.
+            if map.get("description").is_some_and(|d| d.is_string()) {
+                map.remove("description");
+            }
+            map.values_mut().for_each(drop_descriptions);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(drop_descriptions),
+        _ => {}
     }
 }
 
@@ -675,6 +692,24 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.responses.lock().unwrap().remove(0)
         }
+    }
+
+    #[test]
+    fn the_schema_loses_its_doc_texts_but_keeps_every_field() {
+        let mut v = serde_json::to_value(schemars::schema_for!(ExtractedEvents)).unwrap();
+        let before = v.to_string();
+        drop_descriptions(&mut v);
+        let after = v.to_string();
+        assert!(
+            after.len() * 2 < before.len(),
+            "{} -> {}",
+            before.len(),
+            after.len()
+        );
+        assert!(!after.contains("Null if not said"));
+        // Expense's own field stays.
+        assert!(after.contains("\"description\":{"), "{after}");
+        assert!(after.contains("\"unit_price_major\""));
     }
 
     fn scripted(n: usize, value: Value) -> ScriptedProvider {
