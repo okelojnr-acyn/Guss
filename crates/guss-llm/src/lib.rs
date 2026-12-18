@@ -28,9 +28,55 @@ pub struct JsonCompletionRequest {
     pub temperature: f32,
 }
 
+/// Tokens the provider billed for one call (its `usage` block); zeros when
+/// it sent none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Completion {
+    pub value: Value,
+    pub usage: Usage,
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete_json(&self, req: JsonCompletionRequest) -> Result<Value, LlmError>;
+
+    /// `complete_json` plus the tokens it cost. Providers that can't tell
+    /// report zero.
+    async fn complete_json_metered(
+        &self,
+        req: JsonCompletionRequest,
+    ) -> Result<Completion, LlmError> {
+        Ok(Completion {
+            value: self.complete_json(req).await?,
+            usage: Usage::default(),
+        })
+    }
+
+    /// The model name, for the per-message record.
+    fn model(&self) -> &str {
+        ""
+    }
+}
+
+fn usage_of(body: &Value) -> Usage {
+    let n = |k: &str| body["usage"][k].as_u64().unwrap_or(0);
+    Usage {
+        prompt_tokens: n("prompt_tokens"),
+        completion_tokens: n("completion_tokens"),
+    }
 }
 
 /// One implementation against the OpenAI-compatible `/chat/completions`
@@ -142,6 +188,17 @@ pub fn strict_schema(schema: &Value) -> Value {
 #[async_trait]
 impl LlmProvider for OpenAiCompatibleProvider {
     async fn complete_json(&self, req: JsonCompletionRequest) -> Result<Value, LlmError> {
+        Ok(self.complete_json_metered(req).await?.value)
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn complete_json_metered(
+        &self,
+        req: JsonCompletionRequest,
+    ) -> Result<Completion, LlmError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let schema = strict_schema(&req.json_schema);
 
@@ -178,7 +235,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .and_then(|c| c.as_str())
             .ok_or(LlmError::EmptyCompletion)?;
 
-        serde_json::from_str(content).map_err(|e| LlmError::InvalidJson(e.to_string()))
+        let value =
+            serde_json::from_str(content).map_err(|e| LlmError::InvalidJson(e.to_string()))?;
+        Ok(Completion {
+            value,
+            usage: usage_of(&body),
+        })
     }
 }
 
@@ -241,6 +303,33 @@ mod tests {
         let provider = OpenAiCompatibleProvider::new(server.uri(), None, "test-model");
         let result = provider.complete_json(sample_request()).await.unwrap();
         assert_eq!(result, json!({"events": []}));
+    }
+
+    #[tokio::test]
+    async fn reports_the_providers_token_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "{}"}}],
+                "usage": {"prompt_tokens": 812, "completion_tokens": 40, "total_tokens": 852}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiCompatibleProvider::new(server.uri(), None, "m1");
+        let c = provider
+            .complete_json_metered(sample_request())
+            .await
+            .unwrap();
+        assert_eq!(
+            c.usage,
+            Usage {
+                prompt_tokens: 812,
+                completion_tokens: 40
+            }
+        );
+        assert_eq!(provider.model(), "m1");
     }
 
     #[tokio::test]

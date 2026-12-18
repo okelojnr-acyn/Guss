@@ -3,7 +3,7 @@ use guss_core::domain::{
     BusinessEvent, DebtPayment, Expense, Note, Sale, SourceChannel, StockUpdate,
 };
 use guss_core::money::CurrencyAmount;
-use guss_llm::{JsonCompletionRequest, LlmError, LlmProvider};
+use guss_llm::{JsonCompletionRequest, LlmError, LlmProvider, Usage};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -55,6 +55,10 @@ impl<P: LlmProvider> Nlu<P> {
         }
     }
 
+    pub fn model(&self) -> &str {
+        self.provider.model()
+    }
+
     /// The events Guss could fully work out; anything with a problem
     /// (see `extract_checked`) is left out.
     pub async fn extract(
@@ -93,6 +97,7 @@ impl<P: LlmProvider> Nlu<P> {
             .expect("ExtractedEvents schema always serializes");
         let system = system_prompt(&self.language, context_snippets);
         let mut user_prompt = text.to_string();
+        let mut usage = Usage::default();
 
         for attempt in 0..=self.max_retries {
             let request = JsonCompletionRequest {
@@ -103,13 +108,17 @@ impl<P: LlmProvider> Nlu<P> {
                 temperature: 0.0,
             };
 
-            let value = self.provider.complete_json(request).await?;
+            let completion = self.provider.complete_json_metered(request).await?;
+            usage += completion.usage;
+            let value = completion.value;
 
             match serde_json::from_value::<ExtractedEvents>(value.clone()) {
                 Ok(dto) => {
                     let mut out = Extraction {
                         question: dto.question,
                         days_ago: dto.days_ago.filter(|d| *d > 0),
+                        usage,
+                        calls: attempt + 1,
                         ..Extraction::default()
                     };
                     for e in dto.events {
@@ -158,6 +167,9 @@ pub struct Extraction {
     /// "yesterday" -> 1: the events happened that many days ago (the
     /// caller dates them in the shop's time zone).
     pub days_ago: Option<u32>,
+    /// Tokens over every attempt, and how many calls it took.
+    pub usage: Usage,
+    pub calls: u32,
 }
 
 /// Something in a message that Guss must not guess at.
