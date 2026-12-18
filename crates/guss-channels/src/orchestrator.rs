@@ -225,6 +225,7 @@ pub struct Orchestrator<P: LlmProvider, S: Store> {
     /// Friday, for step-up checks on large returns (plan 16.4); None
     /// without Friday (nothing to check against).
     step_up: Option<Arc<crate::friday::FridayClient>>,
+    metrics: crate::metrics::Metrics,
 }
 
 impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
@@ -238,7 +239,12 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             held: Mutex::new(HashMap::new()),
             scanned: Mutex::new(HashMap::new()),
             step_up: None,
+            metrics: crate::metrics::Metrics::default(),
         }
+    }
+
+    pub fn metrics(&self) -> &crate::metrics::Metrics {
+        &self.metrics
     }
 
     /// Large customer returns need the person's passkey (plan 16.4).
@@ -311,6 +317,35 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         source_channel: SourceChannel,
         text: &str,
     ) -> Result<String, OrchestratorError> {
+        let started = std::time::Instant::now();
+        let mut trace = crate::metrics::Trace {
+            route: "command",
+            outcome: "command",
+            ..Default::default()
+        };
+        let result = self
+            .handle_traced(actor, conversation_key, source_channel, text, &mut trace)
+            .await;
+        if result.is_err() {
+            trace.outcome = "error";
+        }
+        self.metrics.record(
+            actor.role.as_str(),
+            self.nlu.model(),
+            &trace,
+            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        );
+        result
+    }
+
+    async fn handle_traced(
+        &self,
+        actor: &Actor,
+        conversation_key: &str,
+        source_channel: SourceChannel,
+        text: &str,
+        trace: &mut crate::metrics::Trace,
+    ) -> Result<String, OrchestratorError> {
         let trimmed = text.trim().to_lowercase();
         let language = self.business.language.as_str();
         let home = self.home_currency();
@@ -375,7 +410,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         }
 
         let reply = self
-            .extract_and_commit(actor, conversation_key, source_channel, text, &home)
+            .extract_and_commit(actor, conversation_key, source_channel, text, &home, trace)
             .await?;
         Ok(match dropped_note {
             Some(note) => format!("{note}\n{reply}"),
@@ -394,7 +429,9 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         source_channel: SourceChannel,
         text: &str,
         home: &str,
+        trace: &mut crate::metrics::Trace,
     ) -> Result<String, OrchestratorError> {
+        trace.route = "model";
         let language = self.business.language.as_str();
         let keywords = extract_keywords(text);
         let context = self
@@ -426,7 +463,11 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                 &context_snippets,
             )
             .await?;
+        trace.usage = extraction.usage;
+        trace.calls = extraction.calls;
+        trace.outcome = "events";
         if !extraction.issues.is_empty() {
+            trace.outcome = "unclear";
             // Save nothing from a message Guss couldn't fully work out: half
             // a message recorded is harder to fix than none.
             return Ok(issues_reply(&extraction.issues, language));
@@ -444,8 +485,10 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
 
         if events.is_empty() {
             if let Some(q) = extraction.question {
+                trace.outcome = "question";
                 return self.answer(actor, &q).await;
             }
+            trace.outcome = "nothing";
             return Ok(no_events_reply(language));
         }
         self.prepare(actor, conversation_key, events, home).await
@@ -2438,6 +2481,25 @@ This month: 1 "
         o.handle_message("chat", SourceChannel::Telegram, text)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_message_is_counted_by_route_and_outcome() {
+        let o = orchestrator(kes_sale(), "en", OtherCurrencyPolicy::Ask).await;
+        say(&o, "sold 3 rice at 120").await;
+        say(&o, "undo").await;
+        let m = o.metrics().render();
+        assert!(
+            m.contains("guss_messages_total{route=\"model\",outcome=\"events\",role=\"owner\"} 1"),
+            "{m}"
+        );
+        assert!(
+            m.contains(
+                "guss_messages_total{route=\"command\",outcome=\"command\",role=\"owner\"} 1"
+            ),
+            "{m}"
+        );
+        assert!(m.contains("guss_llm_calls_total 1"), "{m}");
     }
 
     #[tokio::test]

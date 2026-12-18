@@ -6,6 +6,7 @@
 //!
 //! Routes:
 //!   GET  /health            - no auth, for uptime checks
+//!   GET  /metrics           - message and token totals (Prometheus text)
 //!   POST /api/chat          - {conversation_id, text} -> {reply}
 //!   GET  /api/report?window=day|week|month -> {reply}
 //!   GET  /api/voids          - void requests waiting for a decision
@@ -84,6 +85,7 @@ where
     });
     Router::new()
         .route("/health", get(health::<P, S>))
+        .route("/metrics", get(metrics::<P, S>))
         .route("/api/chat", post(chat::<P, S>))
         .route("/api/report", get(report::<P, S>))
         .route("/api/voids", get(voids::<P, S>))
@@ -277,6 +279,21 @@ async fn health<P: LlmProvider, S: Store>(
         status: "ok",
         business: state.orchestrator.business().name.clone(),
     })
+}
+
+/// Behind the token: totals tell how busy the business is.
+async fn metrics<P: LlmProvider, S: Store>(
+    State(state): State<Arc<AppState<P, S>>>,
+    headers: HeaderMap,
+) -> Response {
+    if !token_ok(&state.token, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
+    }
+    (
+        [("content-type", "text/plain; version=0.0.4")],
+        state.orchestrator.metrics().render(),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

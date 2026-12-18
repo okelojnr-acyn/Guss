@@ -8,6 +8,7 @@ pub mod friday_report;
 pub mod friday_sync;
 pub mod items;
 mod journal_texts;
+pub mod metrics;
 pub mod orchestrator;
 pub mod receipts;
 pub mod telegram;
