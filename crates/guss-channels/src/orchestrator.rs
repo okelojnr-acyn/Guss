@@ -174,6 +174,18 @@ impl OrchestratorError {
         let why: String = match self {
             OrchestratorError::Nlu(NluError::Llm(guss_llm::LlmError::Request(msg))) => ai(msg).into(),
             OrchestratorError::Nlu(NluError::Llm(_)) => ai("").into(),
+            OrchestratorError::Nlu(NluError::OverBudget) => t(
+                "Guss has used today's AI allowance. Plain entries like \"sold 3 rice at 120\" still work; the rest works again tomorrow.",
+                "Guss sudah memakai jatah AI hari ini. Catatan sederhana seperti \"jual 3 beras 12000\" tetap bisa; sisanya bisa lagi besok.",
+                "Guss imetumia kiwango cha AI cha leo. Maingizo rahisi kama \"sold 3 rice at 120\" bado yanafanya kazi; mengine kesho.",
+            )
+            .into(),
+            OrchestratorError::Nlu(NluError::RateLimited) => t(
+                "That's a lot of messages in one hour. Wait a few minutes and try again.",
+                "Terlalu banyak pesan dalam satu jam. Tunggu beberapa menit lalu coba lagi.",
+                "Ni jumbe nyingi kwa saa moja. Subiri dakika chache kisha ujaribu tena.",
+            )
+            .into(),
             OrchestratorError::Nlu(NluError::Unparseable { .. }) => t(
                 "I couldn't make sense of that one. Try saying it another way, e.g. \"sold 3 rice at 120\".",
                 "Saya tidak bisa memahami pesan itu. Coba katakan dengan cara lain, misalnya \"jual 3 beras 12000\".",
@@ -326,8 +338,12 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         let result = self
             .handle_traced(actor, conversation_key, source_channel, text, &mut trace)
             .await;
-        if result.is_err() {
-            trace.outcome = "error";
+        match &result {
+            Err(OrchestratorError::Nlu(NluError::OverBudget | NluError::RateLimited)) => {
+                trace.outcome = "over_budget";
+            }
+            Err(_) => trace.outcome = "error",
+            Ok(_) => {}
         }
         self.metrics.record(
             actor.role.as_str(),
@@ -442,7 +458,8 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             .into_iter()
             .map(|d| format!("{}: {}", d.title, d.content))
             .collect();
-        if let Some(line) = self.catalog().await?.context_line(language) {
+        let catalog = self.catalog().await?;
+        if let Some(line) = catalog.context_line(language) {
             context_snippets.push(line);
         }
         if let Some((at, item)) = self.scanned.lock().await.get(conversation_key)
@@ -453,16 +470,20 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             ));
         }
 
+        let known = |name: &str| catalog.find(name).map(|i| i.name.clone());
         let extraction = self
             .nlu
-            .extract_checked(
+            .extract_routed(
                 self.business.id,
+                &actor.id,
                 source_channel,
                 text,
                 &self.business.default_currency,
                 &context_snippets,
+                &known,
             )
             .await?;
+        trace.route = extraction.route;
         trace.usage = extraction.usage;
         trace.calls = extraction.calls;
         trace.outcome = "events";
@@ -2503,6 +2524,32 @@ This month: 1 "
     }
 
     #[tokio::test]
+    async fn a_plain_sale_of_a_known_item_skips_the_model() {
+        // The model would read "bread": proof the parser answered.
+        let bread = json!({"events": [{"kind": "sale", "item_name": "bread", "quantity": 9.0,
+            "unit_price_major": 1.0, "currency": null, "category": null}]});
+        let o = orchestrator(bread, "en", OtherCurrencyPolicy::Ask).await;
+        let rice = guss_core::domain::Item {
+            name: "rice".into(),
+            base_unit: None,
+            units: vec![],
+            aliases: vec![],
+        };
+        o.store.save_item(o.business.id, &rice).await.unwrap();
+        say(&o, "sold 3 rices at 120").await;
+        say(&o, "thanks").await;
+        assert_eq!(saved_sales(&o).await.len(), 1);
+        assert_eq!(saved_sales(&o).await[0].amount.minor_units, 36000);
+        let m = o.metrics().render();
+        assert!(m.contains("route=\"parser\",outcome=\"events\""), "{m}");
+        assert!(
+            m.contains("route=\"small_talk\",outcome=\"nothing\""),
+            "{m}"
+        );
+        assert!(m.contains("guss_llm_calls_total 0"), "{m}");
+    }
+
+    #[tokio::test]
     async fn a_swahili_shop_gets_swahili_replies() {
         let o = orchestrator(kes_sale(), "sw", OtherCurrencyPolicy::Ask).await;
         let reply = say(&o, "nimeuza mchele 3 kwa 120").await;
@@ -2988,8 +3035,7 @@ This month: 1 "
         use guss_core::people::Role;
         let restock = json!({"events": [{"kind": "stock_update", "item_name": "Sodas", "delta": 10.0,
             "unit": "bottles", "unit_cost_major": null, "total_cost_major": null, "reorder_threshold": null}]});
-        let sale = json!({"events": [{"kind": "sale", "item_name": "soda", "quantity": 3.0, "unit": null,
-            "unit_price_major": 80.0, "total_major": null, "currency": null, "category": null}]});
+        // "sold 3 soda at 80" is about a known item: the parser reads it, no model reply.
         let transport = json!({"events": [{"kind": "expense", "description": "transport", "amount_major": 500.0,
             "quantity": null, "unit_amount_major": null, "currency": null, "category": null}]});
         let ask_stock =
@@ -3009,7 +3055,6 @@ This month: 1 "
         };
         let script = Script(std::sync::Mutex::new(vec![
             restock,
-            sale,
             transport,
             ask_stock,
             ask_transport,
@@ -3286,8 +3331,9 @@ This month: 1 "
             language: "en".into(),
             timezone: "UTC".into(),
         };
+        // The 1st sale adds rice to the catalogue (a new prompt, so no cache
+        // hit for the 2nd); the 3rd comes from the cache.
         let script = Script(std::sync::Mutex::new(vec![
-            usual.clone(),
             usual.clone(),
             usual,
             typo.clone(),

@@ -347,6 +347,46 @@ mod scoring {
         cases().into_iter().find(|c| c.id == id).unwrap()
     }
 
+    struct NoModel;
+
+    #[async_trait::async_trait]
+    impl guss_llm::LlmProvider for NoModel {
+        async fn complete_json(
+            &self,
+            _req: guss_llm::JsonCompletionRequest,
+        ) -> Result<serde_json::Value, guss_llm::LlmError> {
+            Err(guss_llm::LlmError::EmptyCompletion)
+        }
+    }
+
+    /// Whatever skips the model (small talk, the plain-sale parser) must
+    /// still pass every case, even if the shop knew every item named.
+    #[tokio::test]
+    async fn the_no_model_routes_never_fail_a_case() {
+        let mut skipped = 0;
+        for c in cases() {
+            let nlu = Nlu::new(NoModel, c.lang.clone());
+            let known = |n: &str| Some(n.to_string());
+            let Ok(got) = nlu
+                .extract_routed(
+                    Uuid::new_v4(),
+                    "p",
+                    SourceChannel::Cli,
+                    &c.text,
+                    &c.currency,
+                    &[],
+                    &known,
+                )
+                .await
+            else {
+                continue;
+            };
+            skipped += 1;
+            assert_eq!(score(&c, &got.events), None, "{} via {}", c.id, got.route);
+        }
+        assert!(skipped > 0);
+    }
+
     #[test]
     fn every_case_parses_and_ids_are_unique() {
         let all = cases();

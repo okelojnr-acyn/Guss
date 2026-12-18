@@ -218,7 +218,10 @@ async fn main() {
         config.llm.api_key.clone(),
         config.llm.model.clone(),
     );
-    let nlu = Nlu::new(provider, business.language.clone());
+    let nlu = Nlu::new(provider, business.language.clone()).with_limits(guss_nlu::Limits {
+        daily_tokens: config.llm.daily_tokens,
+        person_per_hour: config.llm.person_per_hour,
+    });
     let voice = Arc::new(build_voice_support(&config, &business.language));
     let friday = match (
         config
