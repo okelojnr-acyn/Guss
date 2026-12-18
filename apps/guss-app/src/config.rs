@@ -41,6 +41,20 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     #[serde(default = "default_llm_model")]
     pub model: String,
+    /// Tokens per day for the whole business (`GUSS_LLM__DAILY_TOKENS`); 0 = no cap.
+    #[serde(default = "default_daily_tokens")]
+    pub daily_tokens: u64,
+    /// Messages one person may send to the model per hour; 0 = no cap.
+    #[serde(default = "default_person_per_hour")]
+    pub person_per_hour: u32,
+}
+
+fn default_daily_tokens() -> u64 {
+    guss_nlu::Limits::default().daily_tokens
+}
+
+fn default_person_per_hour() -> u32 {
+    guss_nlu::Limits::default().person_per_hour
 }
 
 fn default_llm_base_url() -> String {
