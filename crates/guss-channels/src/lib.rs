@@ -13,6 +13,7 @@ pub mod orchestrator;
 pub mod receipts;
 pub mod telegram;
 pub mod telegram_ux;
+pub mod tools;
 pub mod voice_support;
 pub mod web;
 pub mod whatsapp;
