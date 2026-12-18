@@ -846,7 +846,24 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                     Some(item) => (item.name.clone(), item.base_unit.clone()),
                     None => (items::normalize_name(item_name), None),
                 };
-                let left = self.store.current_stock(self.business.id, &name).await?;
+                // Linked: Friday's count, which the tills and Inventory change
+                // too (Guss's journal only sees what was said to Guss).
+                let from_friday = match self.friday_as(actor).await {
+                    Some((friday, token)) => {
+                        match crate::friday_report::stock_of(friday, &token, &name).await {
+                            Ok(q) => q,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "stock not read from Friday; Guss's own count");
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let left = match from_friday {
+                    Some(q) => q,
+                    None => self.store.current_stock(self.business.id, &name).await?,
+                };
                 Ok(texts::stock_left(
                     &name,
                     left,
@@ -2171,6 +2188,69 @@ This month: 1 "
             "{report}"
         );
         assert!(!report.contains("Rice"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn with_friday_linked_stock_left_is_fridays_count() {
+        // Owner, 2026-12-18: Inventory said 20, the till 0, Guss its own
+        // number. Linked, Guss answers with Friday's on-hand, which the
+        // tills and Inventory change too; without Friday, its own journal.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/guss/svc/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"token": "t", "expires_in": 900})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/inventory/products"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name": "Sodas", "on_hand_qty": 0, "reorder_point": 5, "track_inventory": true}
+            ])))
+            .mount(&server)
+            .await;
+        let restock = json!({"events": [{"kind": "stock_update", "item_name": "Sodas", "delta": 20.0,
+            "unit": null, "unit_cost_major": null, "total_cost_major": null, "reorder_threshold": null}]});
+        let ask = json!({"events": [], "question": {"kind": "stock_left", "item_name": "sodas"}});
+        let business = BusinessProfile {
+            id: Uuid::new_v4(),
+            name: "Duka".into(),
+            default_currency: "KES".into(),
+            language: "en".into(),
+            timezone: "UTC".into(),
+        };
+        let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+        let o = Orchestrator::new(
+            Nlu::new(
+                Script(std::sync::Mutex::new(vec![restock, ask.clone(), ask])),
+                "en",
+            ),
+            store,
+            business,
+        );
+        let boss = Actor::new("telegram:5", "Boss", guss_core::people::Role::Owner);
+        o.handle_message_as(&boss, "c", SourceChannel::Telegram, "got 20 sodas")
+            .await
+            .unwrap();
+        // Not linked: Guss's own count.
+        let own = o
+            .handle_message_as(&boss, "c", SourceChannel::Telegram, "how many sodas left?")
+            .await
+            .unwrap();
+        assert!(own.contains(": 20"), "{own}");
+        // Linked: the tills sold them all, Friday says 0.
+        let o = o.with_step_up(Arc::new(crate::friday::FridayClient::new(
+            server.uri(),
+            "fgs_key",
+        )));
+        let linked = o
+            .handle_message_as(&boss, "c", SourceChannel::Telegram, "how many sodas left?")
+            .await
+            .unwrap();
+        assert!(linked.contains(": 0"), "{linked}");
     }
 
     #[tokio::test]

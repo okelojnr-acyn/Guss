@@ -356,6 +356,34 @@ pub async fn low_stock(friday: &FridayClient, token: &str) -> Result<Vec<StockLe
         .collect())
 }
 
+/// Friday's count of one item: Inventory's on-hand, which the tills,
+/// Guss's own sales and Inventory's restocks all change, so it's the one
+/// number everyone sees. `Ok(None)`: Friday has no stock-tracked product
+/// by that name (Guss's own journal answers then).
+pub async fn stock_of(
+    friday: &FridayClient,
+    token: &str,
+    name: &str,
+) -> Result<Option<f64>, FridayError> {
+    let rows = friday.products(token).await?;
+    let products: Vec<Product> =
+        Vec::<Product>::deserialize(rows.as_ref()).map_err(|e| unreadable("products", e))?;
+    // Guss says "soda" for Friday's "Sodas": compare both the way Guss names items.
+    let want = crate::items::normalize_name(name);
+    let full = |p: &Product| {
+        if p.variant_name.is_empty() {
+            crate::items::normalize_name(&p.name)
+        } else {
+            crate::items::normalize_name(&format!("{} {}", p.name, p.variant_name))
+        }
+    };
+    Ok(products
+        .iter()
+        .filter(|p| p.track_inventory)
+        .find(|p| full(p) == want)
+        .map(|p| p.on_hand_qty))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
