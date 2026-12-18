@@ -3035,8 +3035,7 @@ This month: 1 "
         use guss_core::people::Role;
         let restock = json!({"events": [{"kind": "stock_update", "item_name": "Sodas", "delta": 10.0,
             "unit": "bottles", "unit_cost_major": null, "total_cost_major": null, "reorder_threshold": null}]});
-        let sale = json!({"events": [{"kind": "sale", "item_name": "soda", "quantity": 3.0, "unit": null,
-            "unit_price_major": 80.0, "total_major": null, "currency": null, "category": null}]});
+        // "sold 3 soda at 80" is about a known item: the parser reads it, no model reply.
         let transport = json!({"events": [{"kind": "expense", "description": "transport", "amount_major": 500.0,
             "quantity": null, "unit_amount_major": null, "currency": null, "category": null}]});
         let ask_stock =
@@ -3056,7 +3055,6 @@ This month: 1 "
         };
         let script = Script(std::sync::Mutex::new(vec![
             restock,
-            sale,
             transport,
             ask_stock,
             ask_transport,
@@ -3333,13 +3331,8 @@ This month: 1 "
             language: "en".into(),
             timezone: "UTC".into(),
         };
-        let script = Script(std::sync::Mutex::new(vec![
-            usual.clone(),
-            usual.clone(),
-            usual,
-            typo.clone(),
-            typo,
-        ]));
+        // The 2nd and 3rd "sold rice 120" come from the cache.
+        let script = Script(std::sync::Mutex::new(vec![usual, typo.clone(), typo]));
         let o = Orchestrator::new(Nlu::new(script, "en"), store.clone(), business.clone());
         let ask = |text: &'static str| o.handle_message("chat", SourceChannel::Telegram, text);
         let sales = || async {
