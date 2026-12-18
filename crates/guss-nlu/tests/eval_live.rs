@@ -228,6 +228,8 @@ async fn eval_live() {
 
     let mut per_cat: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut failures = Vec::new();
+    // (prompt, completion, calls)
+    let mut tokens = (0u64, 0u64, 0u64);
     for case in cases() {
         if only.as_ref().is_some_and(|o| !o.contains(&case.category)) {
             continue;
@@ -236,19 +238,36 @@ async fn eval_live() {
             OpenAiCompatibleProvider::new(base.clone(), key.clone(), model.clone()),
             case.lang.clone(),
         );
-        let result = nlu
-            .extract(
-                Uuid::new_v4(),
-                SourceChannel::Cli,
-                &case.text,
-                &case.currency,
-                &[],
-            )
-            .await;
+        // A provider's per-minute token cap (Groq on_demand: 8000) is a
+        // wait, not a failed case.
+        let mut waits = 0;
+        let result = loop {
+            let r = nlu
+                .extract_checked(
+                    Uuid::new_v4(),
+                    SourceChannel::Cli,
+                    &case.text,
+                    &case.currency,
+                    &[],
+                )
+                .await;
+            match &r {
+                Err(e) if e.to_string().contains("429") && waits < 5 => {
+                    waits += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+                _ => break r,
+            }
+        };
+        if let Ok(x) = &result {
+            tokens.0 += x.usage.prompt_tokens;
+            tokens.1 += x.usage.completion_tokens;
+            tokens.2 += u64::from(x.calls);
+        }
         let entry = per_cat.entry(case.category.clone()).or_default();
         entry.1 += 1;
         let verdict = match &result {
-            Ok(events) => score(&case, events).map(|why| (why, describe(events))),
+            Ok(x) => score(&case, &x.events).map(|why| (why, describe(&x.events))),
             Err(e) => Some(("extraction error".into(), e.to_string())),
         };
         match verdict {
@@ -267,7 +286,16 @@ async fn eval_live() {
     for (cat, (p, t)) in &per_cat {
         println!("  {cat:<14} {p:>3}/{t:<3}");
     }
-    println!("  {:<14} {pass:>3}/{total:<3}\n", "TOTAL");
+    println!("  {:<14} {pass:>3}/{total:<3}", "TOTAL");
+    let calls = tokens.2.max(1);
+    println!(
+        "  tokens: {} in + {} out over {} calls ({} + {} per call)\n",
+        tokens.0,
+        tokens.1,
+        tokens.2,
+        tokens.0 / calls,
+        tokens.1 / calls
+    );
     if !failures.is_empty() {
         println!("Failures:\n{}", failures.join("\n"));
     }
