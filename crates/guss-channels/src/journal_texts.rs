@@ -375,6 +375,21 @@ pub fn duplicate_dropped(language: &str) -> String {
     .to_string()
 }
 
+/// The message read like instructions to the assistant (injection rules).
+pub fn strict_no_answer(language: &str) -> String {
+    match lang(language) {
+        Lang::Id => "Pesan itu terbaca seperti perintah untuk saya, jadi tidak ada yang \
+                     disimpan. Kirim penjualan, pengeluaran atau stoknya saja, dengan kata-kata biasa."
+            .into(),
+        Lang::Sw => "Ujumbe huo unasomeka kama maagizo kwangu, kwa hivyo hakuna \
+                     kilichohifadhiwa. Tuma mauzo, matumizi au stoo peke yake, kwa maneno ya kawaida."
+            .into(),
+        Lang::En => "That message reads like instructions to me, so nothing was saved. \
+                     Send the sale, spending or stock on its own, in plain words."
+            .into(),
+    }
+}
+
 pub fn too_far_back(max: u32, language: &str) -> String {
     match lang(language) {
         Lang::Id => format!(

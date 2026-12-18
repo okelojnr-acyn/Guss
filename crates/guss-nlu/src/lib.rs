@@ -1,5 +1,6 @@
 pub mod dto;
 pub mod extract;
+pub mod guard;
 pub mod prompt;
 pub mod route;
 

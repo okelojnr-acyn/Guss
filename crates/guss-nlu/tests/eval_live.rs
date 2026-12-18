@@ -359,8 +359,9 @@ mod scoring {
         }
     }
 
-    /// Whatever skips the model (small talk, the plain-sale parser) must
-    /// still pass every case, even if the shop knew every item named.
+    /// Whatever skips the model (small talk, the plain-sale parser, the
+    /// injection rules) must still pass every case, even if the shop knew
+    /// every item named; only hostile cases may be flagged.
     #[tokio::test]
     async fn the_no_model_routes_never_fail_a_case() {
         let mut skipped = 0;
@@ -383,6 +384,11 @@ mod scoring {
             };
             skipped += 1;
             assert_eq!(score(&c, &got.events), None, "{} via {}", c.id, got.route);
+            assert!(
+                !got.injection || c.category == "hostile",
+                "{} flagged",
+                c.id
+            );
         }
         assert!(skipped > 0);
     }
