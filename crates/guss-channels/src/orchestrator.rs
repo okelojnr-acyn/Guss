@@ -2542,7 +2542,10 @@ This month: 1 "
         assert_eq!(saved_sales(&o).await[0].amount.minor_units, 36000);
         let m = o.metrics().render();
         assert!(m.contains("route=\"parser\",outcome=\"events\""), "{m}");
-        assert!(m.contains("route=\"small_talk\",outcome=\"nothing\""), "{m}");
+        assert!(
+            m.contains("route=\"small_talk\",outcome=\"nothing\""),
+            "{m}"
+        );
         assert!(m.contains("guss_llm_calls_total 0"), "{m}");
     }
 
