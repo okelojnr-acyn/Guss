@@ -3331,8 +3331,14 @@ This month: 1 "
             language: "en".into(),
             timezone: "UTC".into(),
         };
-        // The 2nd and 3rd "sold rice 120" come from the cache.
-        let script = Script(std::sync::Mutex::new(vec![usual, typo.clone(), typo]));
+        // The 1st sale adds rice to the catalogue (a new prompt, so no cache
+        // hit for the 2nd); the 3rd comes from the cache.
+        let script = Script(std::sync::Mutex::new(vec![
+            usual.clone(),
+            usual,
+            typo.clone(),
+            typo,
+        ]));
         let o = Orchestrator::new(Nlu::new(script, "en"), store.clone(), business.clone());
         let ask = |text: &'static str| o.handle_message("chat", SourceChannel::Telegram, text);
         let sales = || async {
