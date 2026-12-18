@@ -914,6 +914,9 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
     /// like /report.
     async fn answer(&self, actor: &Actor, q: &BooksQuestion) -> Result<String, OrchestratorError> {
         let language = self.business.language.as_str();
+        if !crate::tools::may(actor.role, q) {
+            return Ok(texts::not_allowed(language).to_string());
+        }
         match q {
             BooksQuestion::StockLeft { item_name } => {
                 let catalog = self.catalog().await?;
@@ -2513,6 +2516,84 @@ This month: 1 "
         o.handle_message("chat", SourceChannel::Telegram, text)
             .await
             .unwrap()
+    }
+
+    /// Role x question x (not linked / linked with the app / linked
+    /// without it), against `tools::TOOLS`. A refused question never
+    /// reaches Friday; an allowed one reads Friday with the person's own
+    /// token, and Friday refusing the app is an answer from Guss's own
+    /// books, not an error.
+    #[tokio::test]
+    async fn the_role_table_holds_for_every_question() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let questions = [
+            BooksQuestion::StockLeft {
+                item_name: "rice".into(),
+            },
+            BooksQuestion::Totals {
+                period: "today".into(),
+                about: Some("transport".into()),
+            },
+            BooksQuestion::Owed {
+                customer: Some("John".into()),
+            },
+            BooksQuestion::Owed { customer: None },
+        ];
+        let refused = texts::not_allowed("en");
+        for role in [Role::Staff, Role::TeamLeader, Role::Manager, Role::Owner] {
+            for q in &questions {
+                let tool = crate::tools::tool_for(q);
+                let allowed = role >= tool.least;
+                for (linked, app_access) in [(false, false), (true, true), (true, false)] {
+                    let case =
+                        format!("{role:?} {} linked={linked} access={app_access}", tool.kind);
+                    let server = MockServer::start().await;
+                    Mock::given(method("POST"))
+                        .and(path("/guss/svc/token"))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .set_body_json(json!({"token": "person-token", "expires_in": 900})),
+                        )
+                        .mount(&server)
+                        .await;
+                    Mock::given(path_regex("^/api/"))
+                        .respond_with(if app_access {
+                            ResponseTemplate::new(200).set_body_json(json!([]))
+                        } else {
+                            ResponseTemplate::new(403)
+                        })
+                        .mount(&server)
+                        .await;
+                    let mut o =
+                        orchestrator(json!({"events": []}), "en", OtherCurrencyPolicy::Ask).await;
+                    if linked {
+                        o = o.with_step_up(Arc::new(crate::friday::FridayClient::new(
+                            server.uri(),
+                            "fgs_key",
+                        )));
+                    }
+                    let actor = Actor::new("telegram:7", "Pat", role);
+                    let reply = o
+                        .answer(&actor, q)
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(reply != refused, allowed, "{case}: {reply}");
+                    let calls = server.received_requests().await.unwrap();
+                    if !allowed || !linked {
+                        assert!(calls.is_empty(), "{case}: Friday was asked");
+                    } else if tool.friday_app.is_some() {
+                        assert!(
+                            calls.iter().any(|r| r.url.path().starts_with("/api/")
+                                && r.headers
+                                    .get("authorization")
+                                    .is_some_and(|h| h == "Bearer person-token")),
+                            "{case}: Friday not read with the person's token"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
