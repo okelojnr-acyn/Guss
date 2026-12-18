@@ -368,12 +368,13 @@ pub async fn stock_of(
     let rows = friday.products(token).await?;
     let products: Vec<Product> =
         Vec::<Product>::deserialize(rows.as_ref()).map_err(|e| unreadable("products", e))?;
-    let want = name.trim().to_lowercase();
+    // Guss says "soda" for Friday's "Sodas": compare both the way Guss names items.
+    let want = crate::items::normalize_name(name);
     let full = |p: &Product| {
         if p.variant_name.is_empty() {
-            p.name.to_lowercase()
+            crate::items::normalize_name(&p.name)
         } else {
-            format!("{} {}", p.name, p.variant_name).to_lowercase()
+            crate::items::normalize_name(&format!("{} {}", p.name, p.variant_name))
         }
     };
     Ok(products
