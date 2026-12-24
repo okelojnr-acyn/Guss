@@ -1147,6 +1147,16 @@ where
     }
 
     // The hospitality and properties packs: read-only questions, no model.
+    // "how are we doing", "report month": the report without the model.
+    if let Some(window) = msg.text().and_then(crate::owner_report::asked) {
+        let reply = orchestrator
+            .handle_report_for(&actor, window)
+            .await
+            .map_err(api)?;
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
     // "send rent prompt to B3": the tenant's M-Pesa prompt for their oldest rent bill.
     if let (Some(f), Some(unit)) = (
         friday_arc.clone(),
