@@ -2604,7 +2604,7 @@ This month: 1 "
                 {"id": "p1", "name": "Soda 500 ml"},
                 {"id": "p2", "name": "Soda 300 ml"},
                 {"id": "p3", "name": "Eggs"},
-                {"id": "p4", "name": "soda", "active": false}
+                {"id": "p4", "name": "soda", "archived": true}
             ])))
             .mount(&server)
             .await;

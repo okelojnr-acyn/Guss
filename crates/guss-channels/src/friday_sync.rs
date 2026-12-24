@@ -954,10 +954,11 @@ fn account_id(accounts: &[Value], code: &str) -> Result<String, Failure> {
         .ok_or_else(|| permanent(format!("Accounting has no account {code}")))
 }
 
-/// A product the business still sells: an archived one (`active: false`)
-/// is never matched, so a removed duplicate can't come back.
+/// A product the business still sells: a removed (archived) one is never
+/// matched, so a removed duplicate can't come back. Friday's product list
+/// leaves archived ones out (Friday #344); this guards an older Friday too.
 pub fn active_product(p: &Value) -> bool {
-    p.get("active").and_then(Value::as_bool) != Some(false)
+    p.get("archived").and_then(Value::as_bool) != Some(true)
 }
 
 /// The Inventory product with this name (any spelling Guss treats as the
