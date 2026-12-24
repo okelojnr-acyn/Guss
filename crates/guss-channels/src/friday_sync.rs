@@ -1365,7 +1365,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = FridayClient::new(server.uri(), KEY);
-        assert_eq!(client.redeem("AbC_9", 7, "Fire").await.unwrap(), "owner");
+        assert_eq!(
+            client.redeem("AbC_9", 7, "Fire").await.unwrap().guss_role,
+            "owner"
+        );
         client.report_bot("DukaGussBot").await.unwrap();
     }
 

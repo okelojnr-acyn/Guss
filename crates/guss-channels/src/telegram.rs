@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::friday::FridayClient;
 use crate::orchestrator::{Notify, Orchestrator, Outcome};
+use crate::shared::Tenants;
 use crate::telegram_ux::{self, Command, TelegramAccess};
 use crate::voice_support::VoiceSupport;
 
@@ -125,10 +126,6 @@ where
     S: Store + Send + Sync + 'static,
 {
     let bot = new_bot(bot_token);
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES));
-    let mut tasks = JoinSet::new();
-    let mut offset: i32 = 0;
-
     tracing::info!("Telegram channel starting (long polling)");
     // Friday's "Link my Telegram" button needs this bot's username.
     if let Some(f) = friday.as_ref() {
@@ -154,6 +151,179 @@ where
     }
     let access = Arc::new(access);
 
+    let bot_for_tasks = bot.clone();
+    poll(&bot, move |msg| {
+        let orchestrator = orchestrator.clone();
+        let voice = voice.clone();
+        let bot = bot_for_tasks.clone();
+        let access = access.clone();
+        let friday = friday.clone();
+        async move {
+            if let Err(e) = handle_message(&orchestrator, &voice, &bot, &access, friday, msg).await
+            {
+                tracing::warn!(error = %e, "failed to handle Telegram message");
+            }
+        }
+    })
+    .await
+}
+
+/// Friday Host's shared Guss: one bot for every business on Friday Cloud
+/// that uses it. Who someone is and which business they're in comes from
+/// Friday; each business keeps its own books (`shared::Tenants`).
+pub async fn run_shared<P, S>(
+    tenants: Arc<Tenants<P, S>>,
+    voice: Arc<VoiceSupport>,
+    bot_token: &str,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    let bot = new_bot(bot_token);
+    tracing::info!("shared Guss: Telegram channel starting (long polling)");
+    telegram_ux::apply_profile(&bot, "Friday", "en").await;
+    // Only people Friday knows, even when Friday can't be reached.
+    let access = Arc::new(TelegramAccess {
+        friday_only: true,
+        ..TelegramAccess::default()
+    });
+    let bot_for_tasks = bot.clone();
+    poll(&bot, move |msg| {
+        let (tenants, voice, access) = (tenants.clone(), voice.clone(), access.clone());
+        let bot = bot_for_tasks.clone();
+        async move {
+            if let Err(e) = handle_shared(&tenants, &voice, &bot, &access, msg).await {
+                tracing::warn!(error = %e, "failed to handle a shared Guss message");
+            }
+        }
+    })
+    .await
+}
+
+/// One message to the shared bot: a Link my Telegram code links them;
+/// anyone else goes to their business's Guss, or is told how to link.
+async fn handle_shared<P, S>(
+    tenants: &Tenants<P, S>,
+    voice: &VoiceSupport,
+    bot: &Bot,
+    access: &TelegramAccess,
+    msg: teloxide::types::Message,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    let Some(user) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let user_id = user.id.0 as i64;
+    // Before they're linked, their own Telegram language is all we know.
+    let language = user.language_code.clone().unwrap_or_else(|| "en".into());
+    if !msg.chat.is_private() {
+        send_text(
+            bot,
+            msg.chat.id,
+            &telegram_ux::private_chats_only(&language),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(Command::StartLink(code)) = msg.text().and_then(telegram_ux::parse_command) {
+        let reply = match tenants
+            .router
+            .redeem(&code, user_id, &user.first_name)
+            .await
+        {
+            Ok(redeemed) => {
+                tracing::info!(user_id, org = %redeemed.org_id, "shared Guss: linked from Friday");
+                tenants.forget_user(user_id).await;
+                match tenants.of_user(user_id).await {
+                    Ok(Some(t)) => {
+                        let b = t.orchestrator.business();
+                        linked_reply(
+                            &t.friday,
+                            user,
+                            msg.chat.id.0,
+                            &b.language,
+                            &b.name,
+                            &redeemed.guss_role,
+                        )
+                        .await
+                    }
+                    _ => telegram_ux::linked_failed(&language, "Friday didn't answer; try again"),
+                }
+            }
+            Err(crate::friday::FridayError::Status { body, .. }) => {
+                telegram_ux::linked_failed(&language, &friday_reason(&body))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "shared Guss: couldn't redeem a link");
+                telegram_ux::linked_failed(&language, "Friday didn't answer; try again")
+            }
+        };
+        send_text(bot, msg.chat.id, &reply).await?;
+        return Ok(());
+    }
+    match tenants.of_user(user_id).await {
+        Ok(Some(t)) => {
+            handle_message(
+                &t.orchestrator,
+                voice,
+                bot,
+                access,
+                Some(t.friday.clone()),
+                msg,
+            )
+            .await
+        }
+        Ok(None) => {
+            send_text(bot, msg.chat.id, &telegram_ux::shared_link_first(&language)).await?;
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
+            send_text(
+                bot,
+                msg.chat.id,
+                &telegram_ux::friday_unreachable(&language),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+/// What someone sees right after linking from Friday: their buttons as
+/// the person they now are (role and jobs from Friday) and what to try.
+async fn linked_reply(
+    f: &FridayClient,
+    user: &teloxide::types::User,
+    chat: i64,
+    language: &str,
+    business_name: &str,
+    guss_role: &str,
+) -> String {
+    let user_id = user.id.0 as i64;
+    f.refresh().await;
+    tracing::info!(user_id, "linked from Friday");
+    forget_packs(chat);
+    let role = guss_core::people::Role::parse(guss_role).unwrap_or(Role::Staff);
+    let linked = Actor::new(format!("telegram:{user_id}"), user.first_name.clone(), role);
+    refresh_packs(Some(f), &linked, chat, language).await;
+    telegram_ux::linked_ok(language, business_name, packs_of(chat))
+}
+
+/// Long-polls Telegram and runs `handle` on each message (a tapped button
+/// becomes one), at most MAX_CONCURRENT_MESSAGES at a time.
+async fn poll<F, Fut>(bot: &Bot, handle: F) -> Result<(), TelegramError>
+where
+    F: Fn(teloxide::types::Message) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES));
+    let mut tasks = JoinSet::new();
+    let mut offset: i32 = 0;
     let mut failures: u32 = 0;
     loop {
         let updates = match bot
@@ -183,7 +353,7 @@ where
 
             let msg = match update.kind {
                 UpdateKind::Message(msg) => Some(msg),
-                UpdateKind::CallbackQuery(q) => tapped(&bot, q).await,
+                UpdateKind::CallbackQuery(q) => tapped(bot, q).await,
                 _ => None,
             };
             if let Some(msg) = msg {
@@ -192,18 +362,10 @@ where
                     .acquire_owned()
                     .await
                     .expect("semaphore never closed");
-                let orchestrator = orchestrator.clone();
-                let voice = voice.clone();
-                let bot = bot.clone();
-                let access = access.clone();
-                let friday = friday.clone();
+                let task = handle(msg);
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) =
-                        handle_message(&orchestrator, &voice, &bot, &access, friday, msg).await
-                    {
-                        tracing::warn!(error = %e, "failed to handle Telegram message");
-                    }
+                    task.await;
                 });
             }
         }
@@ -1440,16 +1602,16 @@ where
         let reply = match friday {
             None => telegram_ux::link_unavailable(&language),
             Some(f) => match f.redeem(code, user_id, &user.first_name).await {
-                Ok(guss_role) => {
-                    f.refresh().await;
-                    tracing::info!(user_id, "linked from Friday");
-                    // Their packs as the person they now are (role and jobs from Friday).
-                    forget_packs(chat_id.0);
-                    let role = guss_core::people::Role::parse(&guss_role).unwrap_or(Role::Staff);
-                    let linked =
-                        Actor::new(format!("telegram:{user_id}"), user.first_name.clone(), role);
-                    refresh_packs(Some(f), &linked, chat_id.0, &language).await;
-                    telegram_ux::linked_ok(&language, &business_name, packs_of(chat_id.0))
+                Ok(redeemed) => {
+                    linked_reply(
+                        f,
+                        user,
+                        chat_id.0,
+                        &language,
+                        &business_name,
+                        &redeemed.guss_role,
+                    )
+                    .await
                 }
                 Err(crate::friday::FridayError::Status { body, .. }) => {
                     telegram_ux::linked_failed(&language, &friday_reason(&body))
@@ -2610,6 +2772,7 @@ WB-9: not done, no parcel WB-9; scan it in first"
             manager_user_ids: vec![],
             owner_chat_id: Some(10),
             allowed_user_ids: vec![],
+            friday_only: false,
         };
         let message: Message =
             serde_json::from_value(sample_message_json(7, 42, "sold 3 rice at 120")).unwrap();
@@ -2650,6 +2813,7 @@ WB-9: not done, no parcel WB-9; scan it in first"
             manager_user_ids: vec![],
             owner_chat_id: Some(42),
             allowed_user_ids: vec![],
+            friday_only: false,
         };
         let message: Message =
             serde_json::from_value(sample_message_json(8, 42, "/start")).unwrap();
@@ -2671,6 +2835,127 @@ WB-9: not done, no parcel WB-9; scan it in first"
             texts[0].starts_with("Hi Test!") && texts[0].contains("/report"),
             "{}",
             texts[0]
+        );
+    }
+
+    const ORG: &str = "207a05e6-c6b0-4035-a475-e9ccb765d73e";
+
+    /// Builds the test shop for the shared Guss and counts how often.
+    struct TestFactory {
+        uri: String,
+        builds: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::shared::TenantFactory<EmptyProvider, SqliteStore> for TestFactory {
+        async fn build(
+            &self,
+            b: &crate::friday::SharedBusiness,
+        ) -> Result<crate::shared::Tenant<EmptyProvider, SqliteStore>, String> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::shared::Tenant {
+                orchestrator: Arc::new(test_orchestrator().await),
+                friday: Arc::new(FridayClient::for_org(&self.uri, "fgs_shared_k", &b.org_id)),
+            })
+        }
+    }
+
+    /// The shared bot: a stranger is told how to link, a Friday outage
+    /// makes nobody an owner, a linked person reaches their business's
+    /// Guss (built once) and its calls to Friday name that business.
+    #[tokio::test]
+    async fn shared_bot_routes_each_person_to_their_business() {
+        use wiremock::matchers::{body_partial_json, path, path_regex};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("(?i)sendmessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": sample_message_json(1, 42, "reply")
+            })))
+            .mount(&server)
+            .await;
+        let whois = |id: i64| {
+            Mock::given(method("POST"))
+                .and(path("/guss/svc/shared/whois"))
+                .and(body_partial_json(json!({"telegram_id": id})))
+        };
+        whois(42)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "org_id": ORG, "name": "Mama Amina", "currency": "KES", "time_zone": "Africa/Nairobi"
+            })))
+            .mount(&server)
+            .await;
+        whois(43)
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "not linked"})))
+            .mount(&server)
+            .await;
+        // Friday is down for the people list: Guss must not fall back to
+        // "no ids configured = anyone is the owner".
+        Mock::given(method("GET"))
+            .and(path("/guss/svc/people"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let factory = Arc::new(TestFactory {
+            uri: server.uri(),
+            builds: Default::default(),
+        });
+        let tenants = crate::shared::Tenants::new(
+            Arc::new(FridayClient::new(server.uri(), "fgs_shared_k")),
+            factory.clone(),
+        );
+        let bot = Bot::new("TEST_TOKEN").set_api_url(server.uri().parse().unwrap());
+        let voice = VoiceSupport::default();
+        let access = TelegramAccess {
+            friday_only: true,
+            ..TelegramAccess::default()
+        };
+        let say = |chat: i64, text: &str| -> Message {
+            serde_json::from_value(sample_message_json(9, chat, text)).unwrap()
+        };
+
+        handle_shared(&tenants, &voice, &bot, &access, say(43, "sold 2 soda"))
+            .await
+            .unwrap();
+        handle_shared(&tenants, &voice, &bot, &access, say(42, "sold 2 soda"))
+            .await
+            .unwrap();
+        handle_shared(&tenants, &voice, &bot, &access, say(42, "sold 1 bread"))
+            .await
+            .unwrap();
+
+        let texts = sent_texts(&server).await;
+        assert!(texts[0].contains("Link my Telegram"), "{texts:?}");
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(
+            texts[1..]
+                .iter()
+                .all(|t| t.contains("connect your Friday account")),
+            "Friday was down, so Guss must refuse, not treat them as the owner: {texts:?}"
+        );
+        assert_eq!(
+            factory.builds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one business, built once"
+        );
+        let people_calls: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path() == "/guss/svc/people")
+            .collect();
+        assert!(!people_calls.is_empty());
+        assert!(
+            people_calls.iter().all(|r| r
+                .headers
+                .get("x-friday-org")
+                .and_then(|v| v.to_str().ok())
+                == Some(ORG)),
+            "calls for the business must name it"
         );
     }
 }

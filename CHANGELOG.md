@@ -7,6 +7,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Shared Guss (`GUSS_FRIDAY__SHARED=true` with Friday's `fgs_shared_` key):
+  one bot for every Friday Cloud business that turned Guss on. Friday says
+  which business a Telegram user is in; each business keeps its own SQLite
+  file under `GUSS_FRIDAY__SHARED_DIR` (default `/app/data/orgs`), model
+  budget and sync. Strangers are told to press Link my Telegram in Friday,
+  and when Friday can't be reached nobody is let in.
 - `PostgresStore`, implementing the same `Store` trait as `SqliteStore`,
   behind the `postgres` Cargo feature. Storage backend is now selected at
   runtime from `GUSS_STORE__URL`'s scheme (`sqlite:` vs

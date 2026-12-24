@@ -202,6 +202,21 @@ setup time (a Meta Business app, webhook verification, a public HTTPS
 URL) but doesn't carry that risk - see
 [setup-whatsapp-cloud-api.md](setup-whatsapp-cloud-api.md).
 
+### Shared Guss (`shared.rs`, `telegram::run_shared`)
+
+Friday Host runs one Guss for every Friday Cloud business that turned it
+on (one bot, `GUSS_FRIDAY__SHARED=true`). Each Telegram message goes
+through `Tenants`: Friday's `/guss/svc/shared/whois` says which business
+the sender is in (kept 10 minutes; Friday's access-changed push clears
+it), and that business's own Orchestrator (its own SQLite file, model
+budget, Friday client sending `X-Friday-Org`) handles the message exactly
+as a business's own Guss would. `/start link-<code>` is redeemed before
+any business is known; Friday answers with the business. Access is
+`friday_only`: with no Telegram ids configured, Friday being down refuses
+everyone instead of opening the bot. Friday's web calls name the business
+in `X-Friday-Org` (`web::Books::Shared`). Not yet: scheduled reports, and
+web chat for a business that hasn't messaged since the last start.
+
 ## Insights and reporting (`guss-insights`)
 
 Aggregation is done in Rust over `Store::list_events` results, not in
