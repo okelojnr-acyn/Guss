@@ -14,6 +14,164 @@ use guss_voice::Tts;
 use guss_voice::tts::{ElevenLabsTts, PiperTts};
 use uuid::Uuid;
 
+use guss_channels::friday::{FridayClient, SharedBusiness};
+use guss_channels::shared::{Tenant, TenantFactory, Tenants, valid_org_id};
+
+/// Builds one business's Guss on the shared Guss: its own SQLite file, its
+/// own model budget, its Friday client (the shared key naming it) and sync.
+struct SharedFactory {
+    url: String,
+    key: String,
+    dir: String,
+    config: AppConfig,
+}
+
+#[async_trait::async_trait]
+impl TenantFactory<OpenAiCompatibleProvider, guss_store::AnyStore> for SharedFactory {
+    async fn build(
+        &self,
+        b: &SharedBusiness,
+    ) -> Result<Tenant<OpenAiCompatibleProvider, guss_store::AnyStore>, String> {
+        if !valid_org_id(&b.org_id) {
+            return Err(format!(
+                "Friday sent a business id that isn't one: {:?}",
+                b.org_id
+            ));
+        }
+        let store = Arc::new(
+            guss_store::AnyStore::connect(&format!("sqlite://{}/{}.db", self.dir, b.org_id))
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        // Friday's name, currency and time zone win, as the settings form does
+        // for a business's own Guss; the id stays, so history is kept.
+        let mut profile = store
+            .load_business_profile()
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| BusinessProfile {
+                id: Uuid::new_v4(),
+                name: String::new(),
+                default_currency: String::new(),
+                language: self.config.business.language.clone(),
+                timezone: String::new(),
+            });
+        let currency = if b.currency.is_empty() {
+            &self.config.business.currency
+        } else {
+            &b.currency
+        };
+        let timezone = if b.time_zone.is_empty() {
+            &self.config.business.timezone
+        } else {
+            &b.time_zone
+        };
+        if (&profile.name, &profile.default_currency, &profile.timezone)
+            != (&b.name, currency, timezone)
+        {
+            profile.name = b.name.clone();
+            profile.default_currency = currency.clone();
+            profile.timezone = timezone.clone();
+            store
+                .save_business_profile(&profile)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let friday = Arc::new(FridayClient::for_org(&self.url, &self.key, &b.org_id));
+        let (sync_client, sync_store, sync_business) =
+            (friday.clone(), store.clone(), profile.clone());
+        tokio::spawn(async move {
+            guss_channels::friday_sync::run(sync_store.as_ref(), &sync_client, sync_business).await;
+        });
+        let llm = &self.config.llm;
+        let provider = OpenAiCompatibleProvider::new(
+            llm.base_url.clone(),
+            llm.api_key.clone(),
+            llm.model.clone(),
+        );
+        // Each business has its own daily model budget (GUSS_LLM__DAILY_TOKENS).
+        let nlu = Nlu::new(provider, profile.language.clone()).with_limits(guss_nlu::Limits {
+            daily_tokens: llm.daily_tokens,
+            person_per_hour: llm.person_per_hour,
+        });
+        let policy = self
+            .config
+            .business
+            .other_currencies
+            .parse::<OtherCurrencyPolicy>()
+            .unwrap_or(OtherCurrencyPolicy::Ask);
+        let orchestrator = Orchestrator::new(nlu, store, profile)
+            .with_other_currency_policy(policy)
+            .with_step_up(friday.clone());
+        Ok(Tenant {
+            orchestrator: Arc::new(orchestrator),
+            friday,
+        })
+    }
+}
+
+/// Friday Host's shared Guss: Telegram, plus the web API Friday pushes to.
+/// Scheduled reports aren't sent here yet; "report" on demand works.
+async fn run_shared(config: AppConfig) {
+    let (Some(url), Some(key), Some(bot)) = (
+        config.friday.url.clone(),
+        config.friday.key.clone(),
+        config.channel.telegram_bot_token.clone(),
+    ) else {
+        eprintln!(
+            "The shared Guss needs GUSS_FRIDAY__URL, GUSS_FRIDAY__KEY and GUSS_CHANNEL__TELEGRAM_BOT_TOKEN."
+        );
+        std::process::exit(1);
+    };
+    if !key.starts_with("fgs_shared_") {
+        eprintln!(
+            "GUSS_FRIDAY__SHARED needs the shared key (fgs_shared_...), not one business's key."
+        );
+        std::process::exit(1);
+    }
+    let dir = config
+        .friday
+        .shared_dir
+        .clone()
+        .unwrap_or_else(|| "/app/data/orgs".to_string());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("Guss couldn't make its data folder {dir}: {e}");
+        std::process::exit(1);
+    }
+    let router = Arc::new(FridayClient::new(&url, &key));
+    let factory = Arc::new(SharedFactory {
+        url,
+        key,
+        dir,
+        config: config.clone(),
+    });
+    let tenants = Arc::new(Tenants::new(router, factory));
+    let voice = Arc::new(build_voice_support(&config, &config.business.language));
+    match config.web.token.as_deref().map(str::trim) {
+        Some(token) if token.len() >= 24 => {
+            let web_config = web::WebConfig {
+                token: token.to_string(),
+                listen_addr: config.web.listen_addr.clone(),
+                notifier: Some(Arc::new(telegram::TelegramNotifier::new(&bot))),
+            };
+            let books = web::Books::Shared(tenants.clone());
+            tokio::spawn(async move {
+                if let Err(e) = web::run_for(books, web_config).await {
+                    tracing::error!(error = %e, "web API stopped");
+                }
+            });
+        }
+        _ => tracing::warn!(
+            "GUSS_WEB__TOKEN (24+ characters) not set: Friday's notices can't reach the shared Guss"
+        ),
+    }
+    tracing::info!(url = %config.friday.url.as_deref().unwrap_or(""), "shared Guss starting");
+    if let Err(e) = telegram::run_shared(tenants, voice, &bot).await {
+        eprintln!("Telegram channel exited with an error: {e}");
+        std::process::exit(1);
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "guss", about = "A self-hosted voice/chat business co-pilot")]
 struct Args {
@@ -148,6 +306,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if config.friday.shared {
+        run_shared(config).await;
+        return;
+    }
 
     let store = match guss_store::AnyStore::connect(&config.store.url).await {
         Ok(store) => Arc::new(store),
@@ -370,6 +533,7 @@ async fn main() {
                 owner_chat_id: config.channel.telegram_owner_chat_id,
                 manager_user_ids,
                 allowed_user_ids,
+                friday_only: false,
             };
             if let Err(e) = telegram::run(orchestrator, voice, token, access, friday).await {
                 eprintln!("Telegram channel exited with an error: {e}");

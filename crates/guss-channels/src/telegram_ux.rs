@@ -17,11 +17,15 @@ pub struct TelegramAccess {
     pub manager_user_ids: Vec<i64>,
     /// Staff: record entries and see today's report.
     pub allowed_user_ids: Vec<i64>,
+    /// Only people Friday knows (the shared Guss): with no ids set this is
+    /// still closed, and Friday being unreachable refuses everyone.
+    pub friday_only: bool,
 }
 
 impl TelegramAccess {
     pub fn is_open(&self) -> bool {
-        self.owner_chat_id.is_none()
+        !self.friday_only
+            && self.owner_chat_id.is_none()
             && self.manager_user_ids.is_empty()
             && self.allowed_user_ids.is_empty()
     }
@@ -579,6 +583,29 @@ pub fn your_id(language: &str, user_id: i64) -> String {
         format!("Kitambulisho chako cha Telegram: {user_id}")
     } else {
         format!("Your Telegram ID: {user_id}")
+    }
+}
+
+/// The shared bot, to someone who isn't linked to a business yet.
+pub fn shared_link_first(language: &str) -> String {
+    if is_id(language) {
+        "Halo! Saya Guss, asisten toko di Friday. Untuk memakai saya, buka Friday, pilih Guss, lalu tekan Link my Telegram (di komputer, pindai kode QR dengan ponsel Anda).".to_string()
+    } else if is_sw(language) {
+        "Habari! Mimi ni Guss, msaidizi wa duka kwenye Friday. Ili kunitumia, fungua Friday, nenda Guss, kisha bonyeza Link my Telegram (kwenye kompyuta, piga picha msimbo wa QR kwa simu yako).".to_string()
+    } else {
+        "Hi! I'm Guss, the shop assistant in Friday. To use me, open Friday, go to Guss and press Link my Telegram (on a computer, scan the QR code with your phone).".to_string()
+    }
+}
+
+/// The shared bot couldn't ask Friday who someone is.
+pub fn friday_unreachable(language: &str) -> String {
+    if is_id(language) {
+        "Saya tidak bisa menghubungi Friday sekarang. Coba lagi sebentar lagi; tidak ada yang tersimpan.".to_string()
+    } else if is_sw(language) {
+        "Siwezi kufikia Friday sasa hivi. Jaribu tena baada ya muda mfupi; hakuna kilichohifadhiwa."
+            .to_string()
+    } else {
+        "I can't reach Friday right now. Try again in a minute; nothing was saved.".to_string()
     }
 }
 
@@ -1251,6 +1278,7 @@ Or tap a button below. /help shows everything."
             manager_user_ids: vec![],
             owner_chat_id: Some(10),
             allowed_user_ids: vec![20],
+            friday_only: false,
         };
         assert!(owned.allows(10) && owned.allows(20) && !owned.allows(30));
         let (ids, bad) = TelegramAccess::parse_ids(" 20, 30;x  40 ");
@@ -1264,6 +1292,7 @@ Or tap a button below. /help shows everything."
             owner_chat_id: Some(10),
             manager_user_ids: vec![15],
             allowed_user_ids: vec![20],
+            friday_only: false,
         };
         assert_eq!(access.role_of(10), Some(Role::Owner));
         assert_eq!(access.role_of(15), Some(Role::Manager));
