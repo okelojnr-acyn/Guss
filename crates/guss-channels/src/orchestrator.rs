@@ -1318,7 +1318,8 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                     .parse()
                     .unwrap_or(chrono_tz::UTC);
                 facts.today = Some(Utc::now().with_timezone(&tz).date_naive());
-                crate::owner_report::render(&facts, &self.business.language)
+                let section = crate::owner_report::render(&facts, &self.business.language);
+                self.summarised(section).await
             }
             None => String::new(),
         };
@@ -1338,6 +1339,38 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             &self.business.timezone,
         ) + &money
             + &note)
+    }
+
+    /// The Money section with the model's two-sentence summary on top, when
+    /// it answers in time and every number it uses is already in the
+    /// section (owner_report::checked); otherwise the section as it is.
+    async fn summarised(&self, section: String) -> String {
+        if section.is_empty() {
+            return section;
+        }
+        let req = crate::owner_report::summary_request(&section, &self.business.language);
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.nlu.provider().complete_json(req),
+        )
+        .await;
+        match asked {
+            Ok(Ok(v)) => match v["summary"]
+                .as_str()
+                .and_then(|s| crate::owner_report::checked(s, &section))
+            {
+                Some(summary) => crate::owner_report::with_summary(&section, &summary),
+                None => {
+                    tracing::info!("report summary dropped: a number not in the report");
+                    section
+                }
+            },
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "report summary not written");
+                section
+            }
+            Err(_) => section,
+        }
     }
 
     /// The regular bills (recurring expenses in `currency`) paid in the last
