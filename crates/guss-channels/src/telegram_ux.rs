@@ -316,6 +316,82 @@ pub fn welcome(language: &str, business: &str, first_name: &str) -> String {
     }
 }
 
+pub fn paylink_pick(language: &str) -> String {
+    if is_id(language) {
+        "Pilih pelanggan untuk dikirimi tautan bayar:".into()
+    } else if is_sw(language) {
+        "Chagua mteja wa kumtumia kiungo cha malipo:".into()
+    } else {
+        "Who gets a pay link? Tap one:".into()
+    }
+}
+
+pub fn nobody_owes(language: &str) -> String {
+    if is_id(language) {
+        "Tidak ada pelanggan yang berutang.".into()
+    } else if is_sw(language) {
+        "Hakuna mteja anayedaiwa.".into()
+    } else {
+        "Nobody owes anything.".into()
+    }
+}
+
+pub fn did_you_mean(language: &str, typed: &str) -> String {
+    if is_id(language) {
+        format!("Tidak ada \"{typed}\" yang berutang. Maksud Anda:")
+    } else if is_sw(language) {
+        format!("Hakuna \"{typed}\" anayedaiwa. Ulimaanisha:")
+    } else {
+        format!("No \"{typed}\" owes anything. Did you mean:")
+    }
+}
+
+pub fn button_expired(language: &str) -> String {
+    if is_id(language) {
+        "Tombol itu sudah tidak berlaku. Kirim perintahnya lagi.".into()
+    } else if is_sw(language) {
+        "Kitufe hicho kimeisha muda. Tuma amri tena.".into()
+    } else {
+        "That button has expired. Send the command again.".into()
+    }
+}
+
+/// The report's periods as (button, /report word).
+pub fn report_periods(language: &str) -> Vec<(&'static str, &'static str)> {
+    if is_id(language) {
+        vec![
+            ("Hari ini", "today"),
+            ("Minggu ini", "week"),
+            ("Bulan ini", "month"),
+            ("Bulan lalu", "lastmonth"),
+        ]
+    } else if is_sw(language) {
+        vec![
+            ("Leo", "today"),
+            ("Wiki hii", "week"),
+            ("Mwezi huu", "month"),
+            ("Mwezi uliopita", "lastmonth"),
+        ]
+    } else {
+        vec![
+            ("Today", "today"),
+            ("This week", "week"),
+            ("This month", "month"),
+            ("Last month", "lastmonth"),
+        ]
+    }
+}
+
+pub fn approve_reject(language: &str) -> (&'static str, &'static str) {
+    if is_id(language) {
+        ("Setujui", "Tolak")
+    } else if is_sw(language) {
+        ("Kubali", "Kataa")
+    } else {
+        ("Approve", "Reject")
+    }
+}
+
 pub fn paylink_usage(language: &str) -> String {
     if is_id(language) {
         "Tulis nama pelanggan: /paylink Budi".into()

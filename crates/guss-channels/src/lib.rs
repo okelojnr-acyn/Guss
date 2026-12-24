@@ -17,6 +17,7 @@ pub mod properties;
 pub mod receipts;
 pub mod restock;
 pub mod telegram;
+pub mod telegram_menu;
 pub mod telegram_ux;
 pub mod tools;
 pub mod voice_support;
