@@ -1341,7 +1341,7 @@ where
                     &bot,
                     chat_id,
                     &format!("{}\n{saved}", say::paid(&total.to_string(), &language)),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await;
                 return;
@@ -1474,6 +1474,8 @@ where
     {
         actor = actor.with_team(people.team_of(user_id));
     }
+    // The message-box buttons follow the business's packs (every plain reply carries them).
+    refresh_packs(friday, &actor, chat_id.0, &language).await;
     // Owners', managers' and team leaders' own chats get their fuller menu, once per run.
     if role >= Role::TeamLeader
         && MANAGER_MENUS
@@ -1650,7 +1652,7 @@ where
                     bot,
                     chat_id,
                     crate::basket::say::ready(&language),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await?;
                 return Ok(());
@@ -1701,14 +1703,20 @@ where
                 return Ok(());
             }
             (Answer::Other, _) | (_, None) => {
-                send_guided(bot, chat_id, say::lapsed(&language), scan_markup(&language)).await?;
+                send_guided(
+                    bot,
+                    chat_id,
+                    say::lapsed(&language),
+                    scan_markup(chat_id.0, &language),
+                )
+                .await?;
             }
             (Answer::Cancel, Some(_)) => {
                 send_guided(
                     bot,
                     chat_id,
                     say::dropped(&language),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await?;
                 return Ok(());
@@ -1730,7 +1738,7 @@ where
                     .record(&actor, &conversation_key, events)
                     .await
                     .unwrap_or_else(|e| e.user_message(&language));
-                send_guided(bot, chat_id, &reply, scan_markup(&language)).await?;
+                send_guided(bot, chat_id, &reply, scan_markup(chat_id.0, &language)).await?;
                 return Ok(());
             }
             (Answer::Phone(phone), Some(b)) => {
@@ -1760,11 +1768,17 @@ where
     match command {
         Some(Command::Start) => {
             let reply = telegram_ux::welcome(&language, &business_name, &user.first_name);
-            send_text(bot, chat_id, &reply).await?;
+            send_guided(bot, chat_id, &reply, scan_markup(chat_id.0, &language)).await?;
             return Ok(());
         }
         Some(Command::Help) => {
-            send_text(bot, chat_id, &telegram_ux::help(&language)).await?;
+            send_guided(
+                bot,
+                chat_id,
+                &telegram_ux::help(&language),
+                scan_markup(chat_id.0, &language),
+            )
+            .await?;
             return Ok(());
         }
         Some(Command::Report(arg)) => {
@@ -1790,7 +1804,9 @@ where
         }
         Some(Command::Scan) => {
             let url = std::env::var("GUSS_CHANNEL__TELEGRAM_SCAN_URL").unwrap_or_default();
-            match telegram_ux::scan_keyboard(url.trim(), &language) {
+            match telegram_ux::main_keyboard(url.trim(), &language, packs_of(chat_id.0))
+                .filter(|_| !url.trim().is_empty())
+            {
                 Some(keyboard) => {
                     bot.send_message(chat_id, telegram_ux::scan_prompt(&language))
                         .reply_markup(keyboard)
@@ -2224,21 +2240,85 @@ async fn deliver(
     Ok(())
 }
 
-/// The scan buttons again, when the scan page is set up.
-fn scan_markup(language: &str) -> Option<teloxide::types::ReplyMarkup> {
+/// Each person's packs (their business's Friday apps and their role), kept
+/// ten minutes so the buttons cost no Friday call per message.
+/// (packs, when read, language) per chat.
+type PackCache = std::collections::HashMap<i64, (telegram_ux::Packs, std::time::Instant, String)>;
+static PACKS: std::sync::LazyLock<std::sync::Mutex<PackCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn packs_of(chat: i64) -> telegram_ux::Packs {
+    PACKS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&chat).map(|p| p.0))
+        .unwrap_or_default()
+}
+
+/// Reads the person's packs again when the kept copy is older than ten minutes.
+async fn refresh_packs(friday: Option<&FridayClient>, actor: &Actor, chat: i64, language: &str) {
+    let fresh = PACKS
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&chat)
+                .map(|p| p.1.elapsed() < std::time::Duration::from_secs(600))
+        })
+        .unwrap_or(false);
+    if fresh {
+        return;
+    }
+    let money = actor.role.can(guss_core::people::Action::ReportWholeShop);
+    let packs = match friday {
+        // Standalone Guss: its own stock and the report, no Friday apps.
+        None => telegram_ux::Packs {
+            money,
+            ..Default::default()
+        },
+        Some(f) => match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => match f.get(&token, "/orgs/me/permissions").await {
+                Ok(me) => telegram_ux::Packs::from_apps(&me["apps"], money),
+                Err(_) => return, // keep what we had; try next time
+            },
+            _ => telegram_ux::Packs {
+                money,
+                ..Default::default()
+            },
+        },
+    };
+    if let Ok(mut m) = PACKS.lock() {
+        m.insert(
+            chat,
+            (packs, std::time::Instant::now(), language.to_string()),
+        );
+    }
+}
+
+/// The language this chat's person was last answered in.
+fn language_of(chat: i64) -> String {
+    PACKS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&chat).map(|p| p.2.clone()))
+        .unwrap_or_default()
+}
+
+/// The message-box buttons for this chat's person (scan page + their packs).
+fn scan_markup(chat: i64, language: &str) -> Option<teloxide::types::ReplyMarkup> {
     let url = std::env::var("GUSS_CHANNEL__TELEGRAM_SCAN_URL").unwrap_or_default();
-    telegram_ux::scan_keyboard(url.trim(), language).map(Into::into)
+    telegram_ux::main_keyboard(url.trim(), language, packs_of(chat)).map(Into::into)
 }
 
 /// The buttons for what comes after a scan: how the customer pays, what
 /// to do with a checked product, or the scan buttons for the next batch.
 fn next_step(conversation_key: &str, language: &str) -> Option<teloxide::types::ReplyMarkup> {
+    let chat: i64 = conversation_key.parse().unwrap_or_default();
     if crate::basket::waiting(conversation_key) {
         Some(telegram_ux::pay_keyboard(language).into())
     } else if crate::basket::last_checked(conversation_key).is_some() {
         Some(telegram_ux::check_keyboard(language).into())
     } else {
-        scan_markup(language)
+        scan_markup(chat, language)
     }
 }
 
@@ -2260,10 +2340,16 @@ async fn send_guided(
     Ok(())
 }
 
+/// A plain reply, with the person's message-box buttons (so they follow the
+/// business's packs without a message of their own).
 async fn send_text(bot: &Bot, chat_id: ChatId, text: &str) -> Result<(), TelegramError> {
-    bot.send_message(chat_id, text)
-        .await
-        .map_err(|e| TelegramError::Api(e.to_string()))?;
+    let mut msg = bot.send_message(chat_id, text);
+    if chat_id.is_user()
+        && let Some(buttons) = scan_markup(chat_id.0, &language_of(chat_id.0))
+    {
+        msg = msg.reply_markup(buttons);
+    }
+    msg.await.map_err(|e| TelegramError::Api(e.to_string()))?;
     Ok(())
 }
 

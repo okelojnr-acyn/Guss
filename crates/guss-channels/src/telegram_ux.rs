@@ -747,43 +747,124 @@ pub async fn apply_profile(bot: &Bot, business: &str, business_language: &str) {
     }
 }
 
-/// The one-button keyboard that opens the scan page in Telegram.
-pub fn scan_keyboard(url: &str, language: &str) -> Option<teloxide::types::KeyboardMarkup> {
-    use teloxide::types::{ButtonRequest, KeyboardButton, KeyboardMarkup, WebAppInfo};
+/// What a person's message-box buttons offer: the business's Friday apps
+/// (GET /orgs/me/permissions `apps`) and whether they see the money report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Packs {
+    pub fleets: bool,
+    pub inventory: bool,
+    pub hospitality: bool,
+    pub properties: bool,
+    /// Owners and managers: "How are we doing".
+    pub money: bool,
+}
+
+impl Packs {
+    pub fn from_apps(apps: &serde_json::Value, money: bool) -> Self {
+        let on = |a: &str| apps.as_array().is_some_and(|l| l.iter().any(|x| x == a));
+        Self {
+            fleets: on("fleets"),
+            inventory: on("inventory"),
+            hospitality: on("hospitality"),
+            properties: on("properties"),
+            money,
+        }
+    }
+}
+
+/// One-tap questions per pack: (en, id, sw). Each sends its own label as
+/// the message, and the pack's parser takes it (tests below hold that).
+pub const SOLD_OUT: [&str; 3] = ["🍽 Sold out", "🍽 Habis", "🍽 Imeisha"];
+pub const PORTIONS: [&str; 3] = ["🍲 Portions left", "🍲 Sisa porsi", "🍲 Sahani zilizobaki"];
+pub const RENT_OWED: [&str; 3] = [
+    "🏠 Rent owed",
+    "🏠 Sewa belum dibayar",
+    "🏠 Kodi inayodaiwa",
+];
+pub const EMPTY_UNITS: [&str; 3] = ["🔑 Empty units", "🔑 Unit kosong", "🔑 Nyumba zilizo wazi"];
+pub const WHAT_TO_BUY: [&str; 3] = ["🧺 What to buy", "🧺 Yang harus dibeli", "🧺 Nini ninunue"];
+pub const HOW_ARE_WE: [&str; 3] = [
+    "📊 How are we doing",
+    "📊 Bagaimana usaha kita",
+    "📊 Habari ya biashara",
+];
+
+fn label(language: &str, l: [&'static str; 3]) -> &'static str {
+    pick_text(language, l[0], l[1], l[2])
+}
+
+/// The buttons under the message box for this person's business: the scan
+/// page (when set up; Parcels only with Fleets) and one-tap questions for
+/// each pack it has. None when there's nothing to offer.
+pub fn main_keyboard(
+    url: &str,
+    language: &str,
+    packs: Packs,
+) -> Option<teloxide::types::KeyboardMarkup> {
+    use teloxide::types::{KeyboardButton, KeyboardMarkup};
+    let mut rows: Vec<Vec<KeyboardButton>> =
+        scan_rows(url, language, packs.fleets).unwrap_or_default();
+    let mut asks: Vec<&str> = Vec::new();
+    if packs.hospitality {
+        asks.extend([label(language, SOLD_OUT), label(language, PORTIONS)]);
+    }
+    if packs.properties {
+        asks.extend([label(language, RENT_OWED), label(language, EMPTY_UNITS)]);
+    }
+    if packs.inventory {
+        asks.push(label(language, WHAT_TO_BUY));
+    }
+    if packs.money {
+        asks.push(label(language, HOW_ARE_WE));
+    }
+    rows.extend(
+        asks.chunks(2)
+            .map(|c| c.iter().map(|l| KeyboardButton::new(*l)).collect()),
+    );
+    (!rows.is_empty()).then(|| KeyboardMarkup::new(rows).resize_keyboard().persistent())
+}
+
+/// The scan page's buttons as rows; Parcels only for a business with Fleets.
+fn scan_rows(
+    url: &str,
+    language: &str,
+    fleets: bool,
+) -> Option<Vec<Vec<teloxide::types::KeyboardButton>>> {
+    use teloxide::types::{ButtonRequest, KeyboardButton, WebAppInfo};
+    if url.is_empty() {
+        return None;
+    }
     let sep = if url.contains('?') { '&' } else { '?' };
     let button = |label: &str, mode: &str| -> Option<KeyboardButton> {
         let url = format!("{url}{sep}mode={mode}").parse().ok()?;
         Some(KeyboardButton::new(label).request(ButtonRequest::WebApp(WebAppInfo { url })))
     };
-    // Stays under the message box, so scanning is one tap (no /scan each time).
-    Some(
-        KeyboardMarkup::new(vec![
-            vec![
-                button(pick_text(language, "🛒 Sell", "🛒 Jual", "🛒 Uza"), "sell")?,
-                button(
-                    pick_text(
-                        language,
-                        "📦 Stock in",
-                        "📦 Stok masuk",
-                        "📦 Mzigo umeingia",
-                    ),
-                    "stock",
-                )?,
-            ],
-            vec![
-                button(
-                    pick_text(language, "🚚 Parcels", "🚚 Paket", "🚚 Vifurushi"),
-                    "parcel",
-                )?,
-                button(
-                    pick_text(language, "🔎 Check", "🔎 Cek", "🔎 Angalia"),
-                    "check",
-                )?,
-            ],
-        ])
-        .resize_keyboard()
-        .persistent(),
-    )
+    let mut second = Vec::new();
+    if fleets {
+        second.push(button(
+            pick_text(language, "🚚 Parcels", "🚚 Paket", "🚚 Vifurushi"),
+            "parcel",
+        )?);
+    }
+    second.push(button(
+        pick_text(language, "🔎 Check", "🔎 Cek", "🔎 Angalia"),
+        "check",
+    )?);
+    Some(vec![
+        vec![
+            button(pick_text(language, "🛒 Sell", "🛒 Jual", "🛒 Uza"), "sell")?,
+            button(
+                pick_text(
+                    language,
+                    "📦 Stock in",
+                    "📦 Stok masuk",
+                    "📦 Mzigo umeingia",
+                ),
+                "stock",
+            )?,
+        ],
+        second,
+    ])
 }
 
 /// After a Sell scan: how the customer pays, as buttons.
@@ -887,6 +968,106 @@ pub fn print_job(arg: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_message_box_follows_the_business_packs() {
+        let texts = |k: Option<teloxide::types::KeyboardMarkup>| -> Vec<String> {
+            k.map(|k| k.keyboard.into_iter().flatten().map(|b| b.text).collect())
+                .unwrap_or_default()
+        };
+        let url = "https://friday.example/telegram-scan.html";
+        let shop = Packs {
+            inventory: true,
+            ..Packs::default()
+        };
+        assert_eq!(
+            texts(main_keyboard(url, "en", shop)),
+            ["🛒 Sell", "📦 Stock in", "🔎 Check", "🧺 What to buy"]
+        );
+        let courier = Packs {
+            fleets: true,
+            ..Packs::default()
+        };
+        assert!(texts(main_keyboard(url, "en", courier)).contains(&"🚚 Parcels".to_string()));
+        assert!(
+            !texts(main_keyboard(url, "en", shop)).contains(&"🚚 Parcels".to_string()),
+            "no Fleets, no Parcels"
+        );
+        let landlord = Packs {
+            properties: true,
+            money: true,
+            ..Packs::default()
+        };
+        assert_eq!(
+            texts(main_keyboard("", "sw", landlord)),
+            [
+                "🏠 Kodi inayodaiwa",
+                "🔑 Nyumba zilizo wazi",
+                "📊 Habari ya biashara"
+            ]
+        );
+        assert_eq!(main_keyboard("", "en", Packs::default()), None);
+        let apps = serde_json::json!(["invoicing", "hospitality", "inventory"]);
+        assert_eq!(
+            Packs::from_apps(&apps, false),
+            Packs {
+                hospitality: true,
+                inventory: true,
+                ..Packs::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_button_is_understood_by_its_pack() {
+        for i in 0..3 {
+            assert_eq!(
+                crate::hospitality::parse(SOLD_OUT[i]),
+                Some(crate::hospitality::Ask::SoldOut),
+                "{}",
+                SOLD_OUT[i]
+            );
+            assert_eq!(
+                crate::hospitality::parse(PORTIONS[i]),
+                Some(crate::hospitality::Ask::Portions(None)),
+                "{}",
+                PORTIONS[i]
+            );
+            assert_eq!(
+                crate::properties::parse(RENT_OWED[i]),
+                Some(crate::properties::Ask::Unpaid),
+                "{}",
+                RENT_OWED[i]
+            );
+            assert_eq!(
+                crate::properties::parse(EMPTY_UNITS[i]),
+                Some(crate::properties::Ask::Empty),
+                "{}",
+                EMPTY_UNITS[i]
+            );
+            assert!(
+                crate::restock::is_restock_question(WHAT_TO_BUY[i]),
+                "{}",
+                WHAT_TO_BUY[i]
+            );
+            assert!(
+                crate::owner_report::asked(HOW_ARE_WE[i]).is_some(),
+                "{}",
+                HOW_ARE_WE[i]
+            );
+            // and none of them is ever a write
+            for b in [
+                SOLD_OUT[i],
+                PORTIONS[i],
+                RENT_OWED[i],
+                EMPTY_UNITS[i],
+                WHAT_TO_BUY[i],
+                HOW_ARE_WE[i],
+            ] {
+                assert_eq!(crate::pack_writes::parse(b), None, "{b}");
+            }
+        }
+    }
 
     #[test]
     fn print_and_drawer_reach_the_till() {

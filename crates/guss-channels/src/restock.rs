@@ -24,6 +24,7 @@ pub fn is_restock_question(text: &str) -> bool {
         "nini ninunue",
         "ninunue nini",
         "nini kimeisha",
+        "yang harus dibeli",
     ];
     ASKS.iter()
         .any(|a| t == *a || t.starts_with(&format!("{a} ")))
