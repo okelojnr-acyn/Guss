@@ -101,6 +101,10 @@ pub enum Command {
     Print(Option<String>),
     /// Opens the till's cash drawer (managers only; Friday checks).
     Drawer,
+    /// Yes to a stashed pack write (the key from its button).
+    Confirm(Option<String>),
+    /// No to it.
+    Cancel(Option<String>),
     Unknown,
 }
 
@@ -133,6 +137,9 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "scan" | "pindai" | "skani" => Command::Scan,
         "print" | "cetak" | "chapa" => Command::Print(arg),
         "drawer" | "laci" | "droo" => Command::Drawer,
+        // The Yes/No buttons under a pack write (telegram_menu::confirm).
+        "yes" => Command::Confirm(arg),
+        "no" => Command::Cancel(arg),
         _ => Command::Unknown,
     })
 }
@@ -379,6 +386,26 @@ pub fn report_periods(language: &str) -> Vec<(&'static str, &'static str)> {
             ("This month", "month"),
             ("Last month", "lastmonth"),
         ]
+    }
+}
+
+pub fn yes_no(language: &str) -> (&'static str, &'static str) {
+    if is_id(language) {
+        ("Ya", "Tidak")
+    } else if is_sw(language) {
+        ("Ndiyo", "Hapana")
+    } else {
+        ("Yes", "No")
+    }
+}
+
+pub fn dropped_write(language: &str) -> String {
+    if is_id(language) {
+        "Baik, tidak ada yang diubah.".into()
+    } else if is_sw(language) {
+        "Sawa, hakuna kilichobadilishwa.".into()
+    } else {
+        "OK, nothing changed.".into()
     }
 }
 
