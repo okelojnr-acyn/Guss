@@ -862,6 +862,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|p| crate::friday_sync::active_product(p))
             .filter_map(|p| p.get("name").and_then(serde_json::Value::as_str))
             .collect();
         let added = self.new_products.lock().await.clone();
@@ -2602,7 +2603,8 @@ This month: 1 "
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {"id": "p1", "name": "Soda 500 ml"},
                 {"id": "p2", "name": "Soda 300 ml"},
-                {"id": "p3", "name": "Eggs"}
+                {"id": "p3", "name": "Eggs"},
+                {"id": "p4", "name": "soda", "active": false}
             ])))
             .mount(&server)
             .await;
@@ -2659,7 +2661,11 @@ This month: 1 "
         let j = saved().await;
         assert_eq!(j.len(), 1);
         // Guss keeps names in its lower-case form; the sync matches Friday's "Soda 500 ml".
-        assert!(format!("{:?}", j[0]).contains("item_name: \"soda 500 ml\""), "{:?}", j[0]);
+        assert!(
+            format!("{:?}", j[0]).contains("item_name: \"soda 500 ml\""),
+            "{:?}",
+            j[0]
+        );
         assert!(o.product_choices("chat").await.is_none());
 
         // An exact name, any case: Friday's spelling, no question.
