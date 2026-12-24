@@ -236,20 +236,70 @@ pub fn role_cant_use_guss(language: &str) -> String {
 }
 
 /// "/start link-…" worked: the person's chat is linked to their Friday.
-pub fn linked_ok(language: &str, business: &str) -> String {
-    if is_id(language) {
-        format!(
-            "Tertaut! Telegram Anda sekarang terhubung ke akun Friday Anda di {business}. Kirim /help untuk mulai."
-        )
-    } else if is_sw(language) {
-        format!(
-            "Imeunganishwa! Telegram yako sasa imeunganishwa na akaunti yako ya Friday kwa {business}. Tuma /help kuanza."
-        )
-    } else {
-        format!(
-            "Linked! Your Telegram is now connected to your Friday account at {business}. Send /help to start."
-        )
+/// "Linked!", then up to three things this person can try first (from their
+/// packs: what they may do), and the buttons below do the rest. The last step
+/// of the guided setup that starts in Friday Host.
+pub fn linked_ok(language: &str, business: &str, packs: Packs) -> String {
+    let mut tries: Vec<&str> = Vec::new();
+    if packs.sell {
+        tries.push(pick_text(
+            language,
+            "sold 2 bread at 60",
+            "terjual 2 roti 6000",
+            "nimeuza mkate 2 kwa 60",
+        ));
     }
+    if packs.hospitality {
+        tries.push(pick_text(language, "what's sold out?", "habis", "imeisha"));
+    }
+    if packs.properties {
+        tries.push(pick_text(
+            language,
+            "who hasn't paid rent?",
+            "sewa belum dibayar",
+            "nani hajalipa kodi",
+        ));
+    }
+    if packs.stock_in {
+        tries.push(pick_text(
+            language,
+            "bought 10 sugar at 150",
+            "beli 10 gula 15000",
+            "nimenunua sukari 10 kwa 150",
+        ));
+    }
+    if packs.money {
+        tries.push(pick_text(
+            language,
+            "how are we doing?",
+            "bagaimana usaha kita",
+            "habari ya biashara",
+        ));
+    }
+    tries.truncate(3);
+    let head = if is_id(language) {
+        format!("Tertaut ke {business}! Coba kirim:")
+    } else if is_sw(language) {
+        format!("Imeunganishwa na {business}! Jaribu kutuma:")
+    } else {
+        format!("Linked to {business}! Try sending:")
+    };
+    let tail = pick_text(
+        language,
+        "Or tap a button below. /help shows everything.",
+        "Atau ketuk tombol di bawah. /help menampilkan semuanya.",
+        "Au gusa kitufe hapa chini. /help inaonyesha kila kitu.",
+    );
+    let lines: Vec<String> = tries.iter().map(|t| format!("• {t}")).collect();
+    format!(
+        "{head}
+{}
+{tail}",
+        lines.join(
+            "
+"
+        )
+    )
 }
 
 /// "/start link-…" didn't work; `why` is Friday's reason.
@@ -1058,6 +1108,38 @@ mod tests {
                 ..Packs::standalone(false)
             }
         );
+    }
+
+    #[test]
+    fn linking_says_what_to_try_first() {
+        let shop = Packs {
+            money: true,
+            ..Packs::standalone(true)
+        };
+        assert_eq!(
+            linked_ok("en", "Baraka", shop),
+            "Linked to Baraka! Try sending:
+• sold 2 bread at 60
+• bought 10 sugar at 150
+• how are we doing?
+Or tap a button below. /help shows everything."
+        );
+        let landlord = Packs {
+            properties: true,
+            money: true,
+            ..Packs::default()
+        };
+        assert!(linked_ok("sw", "Palm", landlord).contains(
+            "• nani hajalipa kodi
+• habari ya biashara"
+        ));
+        // Never more than three.
+        let all = Packs {
+            hospitality: true,
+            properties: true,
+            ..shop
+        };
+        assert_eq!(linked_ok("en", "X", all).matches("• ").count(), 3);
     }
 
     #[test]

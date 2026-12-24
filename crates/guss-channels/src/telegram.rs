@@ -1409,10 +1409,16 @@ where
         let reply = match friday {
             None => telegram_ux::link_unavailable(&language),
             Some(f) => match f.redeem(code, user_id, &user.first_name).await {
-                Ok(_) => {
+                Ok(guss_role) => {
                     f.refresh().await;
                     tracing::info!(user_id, "linked from Friday");
-                    telegram_ux::linked_ok(&language, &business_name)
+                    // Their packs as the person they now are (role and jobs from Friday).
+                    forget_packs(chat_id.0);
+                    let role = guss_core::people::Role::parse(&guss_role).unwrap_or(Role::Staff);
+                    let linked =
+                        Actor::new(format!("telegram:{user_id}"), user.first_name.clone(), role);
+                    refresh_packs(Some(f), &linked, chat_id.0, &language).await;
+                    telegram_ux::linked_ok(&language, &business_name, packs_of(chat_id.0))
                 }
                 Err(crate::friday::FridayError::Status { body, .. }) => {
                     telegram_ux::linked_failed(&language, &friday_reason(&body))
@@ -2246,6 +2252,13 @@ async fn deliver(
 type PackCache = std::collections::HashMap<i64, (telegram_ux::Packs, std::time::Instant, String)>;
 static PACKS: std::sync::LazyLock<std::sync::Mutex<PackCache>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Drops a person's kept packs (they just linked: read them again).
+fn forget_packs(chat: i64) {
+    if let Ok(mut m) = PACKS.lock() {
+        m.remove(&chat);
+    }
+}
 
 fn packs_of(chat: i64) -> telegram_ux::Packs {
     PACKS
