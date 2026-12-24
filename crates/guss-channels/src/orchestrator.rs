@@ -266,6 +266,11 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
     }
 
     /// Large customer returns need the person's passkey (plan 16.4).
+    /// The Friday client, when Guss is linked (shared with Telegram and sync).
+    pub fn friday(&self) -> Option<&Arc<crate::friday::FridayClient>> {
+        self.step_up.as_ref()
+    }
+
     pub fn with_step_up(mut self, friday: Arc<crate::friday::FridayClient>) -> Self {
         self.step_up = Some(friday);
         self
