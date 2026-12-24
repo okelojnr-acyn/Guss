@@ -728,6 +728,80 @@ pub fn render(f: &Facts, language: &str) -> String {
     )
 }
 
+/// The model may phrase the Money section in two sentences; it never adds
+/// a figure. This asks it, in the business's language.
+pub fn summary_request(section: &str, language: &str) -> guss_llm::JsonCompletionRequest {
+    let lang = match language.get(..2).unwrap_or("en") {
+        "sw" => "Swahili",
+        "id" => "Indonesian",
+        _ => "English",
+    };
+    guss_llm::JsonCompletionRequest {
+        system_prompt: format!(
+            "You help a small business owner read their money report. Write at most two short \
+             sentences in {lang}: what matters most this period and what to do first. Use only \
+             numbers that appear in the report, written exactly as they appear there; never \
+             calculate, round or invent one. No greeting, no headings, no links."
+        ),
+        user_prompt: section.trim().to_string(),
+        schema_name: "report_summary".into(),
+        json_schema: serde_json::json!({
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
+        temperature: 0.2,
+    }
+}
+
+/// Numbers as written ("12,000" and "12000" are the same; "2.2", "-18").
+fn numbers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        let joins = (*c == ',' || *c == '.')
+            && !cur.is_empty()
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        if c.is_ascii_digit() || (*c == '.' && joins) {
+            cur.push(*c);
+        } else if *c == ',' && joins {
+            // a thousands comma: part of the number, not its digits
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The model's summary when it is safe to show: short, no links, and every
+/// number in it is one the section already says. Anything else is dropped
+/// and the report goes out without it.
+pub fn checked(summary: &str, section: &str) -> Option<String> {
+    let s = summary.trim();
+    if s.is_empty() || s.chars().count() > 320 || s.contains("http") || s.contains("www.") {
+        return None;
+    }
+    let known = numbers(section);
+    numbers(s)
+        .iter()
+        .all(|n| known.contains(n))
+        .then(|| s.to_string())
+}
+
+/// The section with the summary under its heading.
+pub fn with_summary(section: &str, summary: &str) -> String {
+    let body = section.trim_start_matches('\n');
+    match body.split_once('\n') {
+        Some((head, rest)) => format!("\n\n{head}\n{summary}\n{rest}"),
+        None => section.to_string(),
+    }
+}
+
 /// Reads everything at once; any part Friday refuses is left out.
 /// `first..=last` is the report's window in the business's calendar.
 pub async fn read(
@@ -812,6 +886,31 @@ pub async fn read(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_summary_shows_only_with_the_reports_own_numbers() {
+        let section = "\n\nMoney\nProfit: KES 18,400 on sales of KES 96,000 (+12% on the period before)\n\
+                       Transport is up 2.2x, check it";
+        let ok = "Profit is KES 18,400, up 12%; transport is 2.2x your usual, so check it first.";
+        assert_eq!(checked(ok, section).as_deref(), Some(ok));
+        // "18400" without the comma is the same number.
+        assert!(checked("You made KES 18400.", section).is_some());
+        // A figure the report doesn't say: dropped, whatever else is right.
+        assert_eq!(
+            checked("Profit is KES 18,400, about 19% of sales.", section),
+            None
+        );
+        assert_eq!(checked("Profit is KES 18,500.", section), None);
+        assert_eq!(checked("See https://example.com", section), None);
+        assert_eq!(checked("", section), None);
+        assert_eq!(checked(&"Sell more. ".repeat(40), section), None);
+        assert_eq!(
+            with_summary(section, ok),
+            format!(
+                "\n\nMoney\n{ok}\nProfit: KES 18,400 on sales of KES 96,000 (+12% on the period before)\nTransport is up 2.2x, check it"
+            )
+        );
+    }
 
     #[test]
     fn asked_in_fixed_words() {
