@@ -757,17 +757,51 @@ pub struct Packs {
     pub properties: bool,
     /// Owners and managers: "How are we doing".
     pub money: bool,
+    /// The scan page's buttons this person may use (Friday's access rules):
+    /// Sell (pos.sell), Stock in (stock.write), Parcels (Fleets on and
+    /// deliveries.write: drivers and warehouse staff).
+    pub sell: bool,
+    pub stock_in: bool,
+    pub parcels: bool,
 }
 
 impl Packs {
     pub fn from_apps(apps: &serde_json::Value, money: bool) -> Self {
+        Self::from_permissions(&serde_json::json!({ "apps": apps }), money)
+    }
+
+    /// From Friday's GET /orgs/me/permissions: the business's apps and this
+    /// person's rules. A Friday too old to send rules: apps alone decide.
+    pub fn from_permissions(me: &serde_json::Value, money: bool) -> Self {
+        let apps = &me["apps"];
         let on = |a: &str| apps.as_array().is_some_and(|l| l.iter().any(|x| x == a));
+        let rules = me["rules"].as_object();
+        let may = |rule: &str| {
+            rules.is_none_or(|r| {
+                r.get(rule)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            })
+        };
         Self {
             fleets: on("fleets"),
             inventory: on("inventory"),
             hospitality: on("hospitality"),
             properties: on("properties"),
             money,
+            sell: may("pos.sell"),
+            stock_in: may("stock.write"),
+            parcels: on("fleets") && may("deliveries.write"),
+        }
+    }
+
+    /// Guss on its own (no Friday): its own sales and stock, no parcels.
+    pub fn standalone(money: bool) -> Self {
+        Self {
+            money,
+            sell: true,
+            stock_in: true,
+            ..Self::default()
         }
     }
 }
@@ -802,8 +836,7 @@ pub fn main_keyboard(
     packs: Packs,
 ) -> Option<teloxide::types::KeyboardMarkup> {
     use teloxide::types::{KeyboardButton, KeyboardMarkup};
-    let mut rows: Vec<Vec<KeyboardButton>> =
-        scan_rows(url, language, packs.fleets).unwrap_or_default();
+    let mut rows: Vec<Vec<KeyboardButton>> = scan_rows(url, language, packs).unwrap_or_default();
     let mut asks: Vec<&str> = Vec::new();
     if packs.hospitality {
         asks.extend([label(language, SOLD_OUT), label(language, PORTIONS)]);
@@ -828,7 +861,7 @@ pub fn main_keyboard(
 fn scan_rows(
     url: &str,
     language: &str,
-    fleets: bool,
+    packs: Packs,
 ) -> Option<Vec<Vec<teloxide::types::KeyboardButton>>> {
     use teloxide::types::{ButtonRequest, KeyboardButton, WebAppInfo};
     if url.is_empty() {
@@ -839,8 +872,26 @@ fn scan_rows(
         let url = format!("{url}{sep}mode={mode}").parse().ok()?;
         Some(KeyboardButton::new(label).request(ButtonRequest::WebApp(WebAppInfo { url })))
     };
+    let mut first = Vec::new();
+    if packs.sell {
+        first.push(button(
+            pick_text(language, "🛒 Sell", "🛒 Jual", "🛒 Uza"),
+            "sell",
+        )?);
+    }
+    if packs.stock_in {
+        first.push(button(
+            pick_text(
+                language,
+                "📦 Stock in",
+                "📦 Stok masuk",
+                "📦 Mzigo umeingia",
+            ),
+            "stock",
+        )?);
+    }
     let mut second = Vec::new();
-    if fleets {
+    if packs.parcels {
         second.push(button(
             pick_text(language, "🚚 Parcels", "🚚 Paket", "🚚 Vifurushi"),
             "parcel",
@@ -850,21 +901,12 @@ fn scan_rows(
         pick_text(language, "🔎 Check", "🔎 Cek", "🔎 Angalia"),
         "check",
     )?);
-    Some(vec![
-        vec![
-            button(pick_text(language, "🛒 Sell", "🛒 Jual", "🛒 Uza"), "sell")?,
-            button(
-                pick_text(
-                    language,
-                    "📦 Stock in",
-                    "📦 Stok masuk",
-                    "📦 Mzigo umeingia",
-                ),
-                "stock",
-            )?,
-        ],
-        second,
-    ])
+    Some(
+        [first, second]
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .collect(),
+    )
 }
 
 /// After a Sell scan: how the customer pays, as buttons.
@@ -978,16 +1020,16 @@ mod tests {
         let url = "https://friday.example/telegram-scan.html";
         let shop = Packs {
             inventory: true,
-            ..Packs::default()
+            ..Packs::standalone(false)
         };
         assert_eq!(
             texts(main_keyboard(url, "en", shop)),
             ["🛒 Sell", "📦 Stock in", "🔎 Check", "🧺 What to buy"]
         );
-        let courier = Packs {
-            fleets: true,
-            ..Packs::default()
-        };
+        let courier = Packs::from_permissions(
+            &serde_json::json!({"apps": ["fleets"], "rules": {"deliveries.write": "all", "pos.sell": "all"}}),
+            false,
+        );
         assert!(texts(main_keyboard(url, "en", courier)).contains(&"🚚 Parcels".to_string()));
         assert!(
             !texts(main_keyboard(url, "en", shop)).contains(&"🚚 Parcels".to_string()),
@@ -1013,9 +1055,47 @@ mod tests {
             Packs {
                 hospitality: true,
                 inventory: true,
-                ..Packs::default()
+                ..Packs::standalone(false)
             }
         );
+    }
+
+    #[test]
+    fn scan_buttons_follow_the_persons_job() {
+        let texts = |k: Option<teloxide::types::KeyboardMarkup>| -> Vec<String> {
+            k.map(|k| k.keyboard.into_iter().flatten().map(|b| b.text).collect())
+                .unwrap_or_default()
+        };
+        let url = "https://friday.example/telegram-scan.html";
+        let me = |rules: serde_json::Value| {
+            Packs::from_permissions(
+                &serde_json::json!({"apps": ["fleets", "inventory"], "rules": rules}),
+                false,
+            )
+        };
+        // A warehouse job: stock in and parcels at the store, no selling.
+        let warehouse = me(
+            serde_json::json!({"stock.write": "loc", "deliveries.write": "loc", "stock.read": "loc"}),
+        );
+        assert_eq!(
+            texts(main_keyboard(url, "en", warehouse)),
+            ["📦 Stock in", "🚚 Parcels", "🔎 Check", "🧺 What to buy"]
+        );
+        // A cashier: sells, no stock in, no parcels.
+        let cashier = me(serde_json::json!({"pos.sell": "loc", "stock.read": "loc"}));
+        assert_eq!(
+            texts(main_keyboard(url, "en", cashier)),
+            ["🛒 Sell", "🔎 Check", "🧺 What to buy"]
+        );
+        // Fleets off: no Parcels, whatever the job.
+        let no_fleets = Packs::from_permissions(
+            &serde_json::json!({"apps": ["inventory"], "rules": {"deliveries.write": "all"}}),
+            false,
+        );
+        assert!(!no_fleets.parcels);
+        // A Friday too old to send rules: the apps decide, as before.
+        let old = Packs::from_permissions(&serde_json::json!({"apps": ["fleets"]}), false);
+        assert!(old.sell && old.stock_in && old.parcels);
     }
 
     #[test]

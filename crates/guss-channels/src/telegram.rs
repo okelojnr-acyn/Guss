@@ -2271,19 +2271,13 @@ async fn refresh_packs(friday: Option<&FridayClient>, actor: &Actor, chat: i64, 
     let money = actor.role.can(guss_core::people::Action::ReportWholeShop);
     let packs = match friday {
         // Standalone Guss: its own stock and the report, no Friday apps.
-        None => telegram_ux::Packs {
-            money,
-            ..Default::default()
-        },
+        None => telegram_ux::Packs::standalone(money),
         Some(f) => match f.token_for_actor(&actor.id).await {
             Ok(Some(token)) => match f.get(&token, "/orgs/me/permissions").await {
-                Ok(me) => telegram_ux::Packs::from_apps(&me["apps"], money),
+                Ok(me) => telegram_ux::Packs::from_permissions(&me, money),
                 Err(_) => return, // keep what we had; try next time
             },
-            _ => telegram_ux::Packs {
-                money,
-                ..Default::default()
-            },
+            _ => telegram_ux::Packs::standalone(money),
         },
     };
     if let Ok(mut m) = PACKS.lock() {
