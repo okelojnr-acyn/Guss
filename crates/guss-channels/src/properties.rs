@@ -30,6 +30,9 @@ pub fn parse(text: &str) -> Option<Ask> {
         "unpaid rent",
         "rent arrears",
         "nani hajalipa kodi",
+        "rent owed",
+        "sewa belum dibayar",
+        "kodi inayodaiwa",
     ];
     const EMPTY: &[&str] = &[
         "which units are empty",
@@ -40,6 +43,8 @@ pub fn parse(text: &str) -> Option<Ask> {
         "vacant units",
         "vacancies",
         "nyumba gani ziko wazi",
+        "unit kosong",
+        "nyumba zilizo wazi",
     ];
     if UNPAID.contains(&t.as_str()) {
         Some(Ask::Unpaid)

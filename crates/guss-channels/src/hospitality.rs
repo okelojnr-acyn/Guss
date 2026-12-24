@@ -37,9 +37,15 @@ pub fn parse(text: &str) -> Option<Ask> {
         "is anything sold out",
         "whats finished on the menu",
         "what is finished on the menu",
+        // The message-box buttons (telegram_ux::PACK_BUTTONS).
+        "habis",
+        "imeisha",
     ];
     if SOLD_OUT.contains(&t.as_str()) {
         return Some(Ask::SoldOut);
+    }
+    if ["sisa porsi", "sahani zilizobaki"].contains(&t.as_str()) {
+        return Some(Ask::Portions(None));
     }
     let rest = t
         .strip_prefix("how many ")
