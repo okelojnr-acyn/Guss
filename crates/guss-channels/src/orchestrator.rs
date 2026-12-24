@@ -1262,7 +1262,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         let mut invoices_paid = Vec::new();
         let mut paid_invoices = Vec::new();
         let mut note = String::new();
-        let mut money = String::new();
+        let mut money = None;
         // Linked to Friday: the tills, invoices paid and Friday's stock count too (plan 20.2 #5).
         if let Some((friday, token)) = self.friday_as(actor).await {
             // Owners and managers also get the money section (profit, owed, spend plan).
@@ -1279,7 +1279,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                 let currency = self.business.default_currency.trim().to_uppercase();
                 let facts =
                     crate::owner_report::read(friday, &token, &currency, first, last, today).await;
-                money = crate::owner_report::render(&facts, &self.business.language);
+                money = Some(facts);
             }
             let from = crate::friday_report::read(friday, &token, self.business.id, span).await;
             match from.till {
@@ -1302,6 +1302,22 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             compute_report(&events, low_stock, window, &self.business.default_currency);
         add_invoice_payments(&mut report, &invoices_paid);
         report.paid_invoices = paid_invoices;
+        // The money section, with Guss's own regular bills in the spend plan.
+        let money = money
+            .map(|mut facts| {
+                facts.regular_monthly = report
+                    .recurring_expenses
+                    .iter()
+                    .filter(|l| {
+                        l.monthly_amount
+                            .currency
+                            .eq_ignore_ascii_case(&facts.currency)
+                    })
+                    .map(|l| l.monthly_amount.amount.minor_units)
+                    .sum();
+                crate::owner_report::render(&facts, &self.business.language)
+            })
+            .unwrap_or_default();
         if from_friday_stock {
             // Guss's own stock count is stale once Friday keeps stock.
             report.declining_no_threshold.clear();

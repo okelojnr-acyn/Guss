@@ -89,6 +89,130 @@ pub struct Facts {
     pub stock_plan: Option<[i64; 3]>,
     /// (product, why, money sitting in it).
     pub overstock: Vec<(String, String, i64)>,
+    /// Expenses by account this window, biggest first, with how many times
+    /// its usual it is when over USUAL_TIMES.
+    pub spent: Vec<(String, i64, Option<f64>)>,
+    /// (thrown away, found missing by counts) over the window.
+    pub waste: Option<(i64, i64)>,
+    /// Regular bills recorded in Guss, per month (rent, salaries).
+    pub regular_monthly: i64,
+    /// Each store's window, when there are two or more.
+    pub stores: Vec<Store>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Store {
+    pub name: String,
+    pub sales: i64,
+    pub previous_sales: i64,
+    pub net: i64,
+    /// Waste + what counts found missing.
+    pub loss: i64,
+}
+
+/// A category is "up" at more than this many times its usual.
+const USUAL_TIMES: f64 = 1.5;
+/// Sales down more than this % on the period before: the store is behind.
+const BEHIND_PCT: i64 = -15;
+
+fn expense_lines(v: &Value) -> Vec<(String, String, i64)> {
+    v["expenses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["code"] != "5000")
+        .map(|l| {
+            (
+                l["code"].as_str().unwrap_or("").to_string(),
+                l["name"].as_str().unwrap_or("?").to_string(),
+                l["amount_cents"].as_i64().unwrap_or(0),
+            )
+        })
+        .filter(|l| l.2 > 0)
+        .collect()
+}
+
+/// Expense accounts this window against their usual (the 28 days before the
+/// window, scaled to its length). Cost of goods (5000) isn't spending.
+pub fn spent(
+    window: &Value,
+    base_28: Option<&Value>,
+    days: i64,
+) -> Vec<(String, i64, Option<f64>)> {
+    let now = expense_lines(window);
+    let base = base_28.map(expense_lines).unwrap_or_default();
+    let total: i64 = now.iter().map(|l| l.2).sum();
+    let mut out: Vec<(String, i64, Option<f64>)> = now
+        .into_iter()
+        .map(|(code, name, amount)| {
+            let usual = base
+                .iter()
+                .find(|b| b.0 == code)
+                .map(|b| b.2 as f64 / 28.0 * days as f64);
+            // Small lines (under 5% of the spending) never flag: noise, not news.
+            let times = usual
+                .filter(|u| *u > 0.0 && amount * 20 >= total)
+                .map(|u| amount as f64 / u)
+                .filter(|t| *t > USUAL_TIMES);
+            (name, amount, times)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// Each named store's sales and net now and before, with its stock losses.
+/// Entries with no store (Guss, manual) aren't a store. Empty under two stores.
+pub fn stores(
+    locations: &Value,
+    now: &Value,
+    before: Option<&Value>,
+    variance: Option<&Value>,
+) -> Vec<Store> {
+    let row = |v: Option<&Value>, id: &str, key: &str| -> i64 {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|r| r["location_id"] == id)
+            .and_then(|r| r[key].as_i64())
+            .unwrap_or(0)
+    };
+    let lost = variance.map(|v| &v["by_location"]);
+    let out: Vec<Store> = locations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["kind"] == "store" || l["kind"].is_null())
+        .filter_map(|l| {
+            let id = l["id"].as_str()?;
+            Some(Store {
+                name: l["name"].as_str().unwrap_or("?").to_string(),
+                sales: row(Some(now), id, "income_cents"),
+                previous_sales: row(before, id, "income_cents"),
+                net: row(Some(now), id, "net_income_cents"),
+                loss: row(lost, id, "wasted_value_cents")
+                    + (-row(lost, id, "gap_value_cents")).max(0),
+            })
+        })
+        .collect();
+    if out.len() < 2 { Vec::new() } else { out }
+}
+
+/// Why store `i` is behind: (sales change when down more than 15% on the
+/// period before, stock losses the highest and over 1.5x the others' average).
+pub fn behind(stores: &[Store], i: usize) -> (Option<i64>, bool) {
+    let s = &stores[i];
+    let down = pct(s.sales, s.previous_sales).filter(|p| *p < BEHIND_PCT);
+    let others: Vec<i64> = stores
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i)
+        .map(|(_, o)| o.loss)
+        .collect();
+    let avg = others.iter().sum::<i64>() as f64 / others.len().max(1) as f64;
+    let lossy =
+        s.loss > 0 && others.iter().all(|o| *o <= s.loss) && s.loss as f64 > avg * USUAL_TIMES;
+    (down, lossy)
 }
 
 /// Owed to the business, from `GET /invoicing/reports/ar-aging`, in `currency`.
@@ -238,6 +362,37 @@ pub fn render(f: &Facts, language: &str) -> String {
             m(net),
         ));
     }
+    if !f.spent.is_empty() {
+        let total: i64 = f.spent.iter().map(|x| x.1).sum();
+        let mut parts: Vec<String> = f
+            .spent
+            .iter()
+            .take(3)
+            .map(|(n, a, t)| match t {
+                Some(t) => format!(
+                    "{n} {} ({}x {})",
+                    m(*a),
+                    (t * 10.0).round() / 10.0,
+                    pick(language, "your usual", "biasanya", "ya kawaida")
+                ),
+                None => format!("{n} {}", m(*a)),
+            })
+            .collect();
+        let rest: i64 = f.spent.iter().skip(3).map(|x| x.1).sum();
+        if rest > 0 {
+            parts.push(format!(
+                "{} {}",
+                pick(language, "other", "lainnya", "mengineyo"),
+                m(rest)
+            ));
+        }
+        out.push(format!(
+            "{} {}: {}",
+            pick(language, "Spent", "Belanja", "Ulitumia"),
+            m(total),
+            parts.join(" · ")
+        ));
+    }
     let mut owed = Vec::new();
     if let Some((total, n, late)) = &f.owed_to_you
         && *total > 0
@@ -293,7 +448,10 @@ pub fn render(f: &Facts, language: &str) -> String {
     }
     if let Some(stock) = f.stock_plan {
         let daily_out = f.last_28.map_or(0, |p| p.expenses / 28);
-        let plan = |i: usize, days: i64| stock[i] + daily_out * days;
+        // A usual day already holds the regular bills when Friday books them;
+        // the larger of the two covers them once, never twice.
+        let running = |days: i64| (daily_out * days).max(f.regular_monthly * days / 30);
+        let plan = |i: usize, days: i64| stock[i] + running(days);
         let mut s = format!(
             "{} {} ≈ {} · {} ≈ {} · {} ≈ {}",
             pick(
@@ -379,6 +537,93 @@ pub fn render(f: &Facts, language: &str) -> String {
             items.join(", ")
         ));
     }
+    let mut careful: Vec<String> = f
+        .spent
+        .iter()
+        .filter_map(|(n, _, t)| {
+            t.map(|t| {
+                format!(
+                    "{n} {} {}x, {}",
+                    pick(language, "is up", "naik", "imepanda"),
+                    (t * 10.0).round() / 10.0,
+                    pick(language, "check it", "periksa", "iangalie")
+                )
+            })
+        })
+        .collect();
+    if let Some((wasted, missing)) = f.waste {
+        let sales = f.pnl.map_or(0, |p| p.sales);
+        // Worth a line at over 1% of sales (any loss when sales are unknown).
+        if wasted + missing > 0 && (sales == 0 || (wasted + missing) * 100 > sales) {
+            careful.push(format!(
+                "{} {} + {} {}, {}",
+                pick(language, "waste", "terbuang", "zilizoharibika"),
+                m(wasted),
+                pick(
+                    language,
+                    "counts short",
+                    "hitungan kurang",
+                    "upungufu wa hesabu"
+                ),
+                m(missing),
+                pick(
+                    language,
+                    "check Inventory, Variance",
+                    "periksa Inventaris, Selisih",
+                    "angalia Bidhaa, Tofauti"
+                )
+            ));
+        }
+    }
+    if !careful.is_empty() {
+        out.push(format!(
+            "{} {}",
+            pick(language, "Watch:", "Perhatikan:", "Angalia:"),
+            careful.join(" · ")
+        ));
+    }
+    for (i, st) in f.stores.iter().enumerate() {
+        let change = pct(st.sales, st.previous_sales)
+            .map(|p| format!(" ({p:+}%)"))
+            .unwrap_or_default();
+        out.push(format!(
+            "{}: {} {}{change} · {} {}",
+            st.name,
+            pick(language, "sales", "penjualan", "mauzo"),
+            m(st.sales),
+            pick(language, "profit", "laba", "faida"),
+            m(st.net)
+        ));
+        let (down, lossy) = behind(&f.stores, i);
+        let mut why = Vec::new();
+        if let Some(p) = down {
+            why.push(format!(
+                "{} {p}% {}",
+                pick(language, "sales", "penjualan", "mauzo"),
+                pick(
+                    language,
+                    "on the period before",
+                    "dari periode sebelumnya",
+                    "ukilinganisha na kipindi kilichopita"
+                )
+            ));
+        }
+        if lossy {
+            why.push(format!(
+                "{} {}",
+                pick(language, "stock lost", "stok hilang", "stoki iliyopotea"),
+                m(st.loss)
+            ));
+        }
+        if !why.is_empty() {
+            out.push(format!(
+                "  {} {}: {}",
+                st.name,
+                pick(language, "is behind", "tertinggal", "iko nyuma"),
+                why.join(", ")
+            ));
+        }
+    }
     if out.is_empty() {
         return String::new();
     }
@@ -406,10 +651,24 @@ pub async fn read(
         format!("/api/accounting/reports/profit-and-loss?start_date={a}&end_date={b}")
     };
     let get = |path: String| async move { friday.get(token, &path).await.ok() };
-    let (pnl, previous, last_28, ar, pos, restock, products, p1, p7, p30) = tokio::join!(
+    let by_store = |a: NaiveDate, b: NaiveDate| {
+        format!("/api/accounting/reports/by-location?start_date={a}&end_date={b}")
+    };
+    let base_last = first - chrono::Days::new(1);
+    let (pnl, previous, last_28, base_28, stores_now, stores_before, locations, variance) = tokio::join!(
         get(pnl_path(first, last)),
         get(pnl_path(prev_first, prev_last)),
         get(pnl_path(today - chrono::Days::new(27), today)),
+        get(pnl_path(base_last - chrono::Days::new(27), base_last)),
+        get(by_store(first, last)),
+        get(by_store(prev_first, prev_last)),
+        get("/orgs/locations".into()),
+        get(format!(
+            "/api/inventory/variance?days={}",
+            span.clamp(1, 90)
+        )),
+    );
+    let (ar, pos, restock, products, p1, p7, p30) = tokio::join!(
         get("/api/invoicing/reports/ar-aging".into()),
         get("/api/inventory/purchase_orders".into()),
         get("/api/inventory/restock".into()),
@@ -435,6 +694,21 @@ pub async fn read(
             _ => None,
         },
         overstock: p30.as_ref().map(overstock).unwrap_or_default(),
+        spent: pnl
+            .as_ref()
+            .map(|w| spent(w, base_28.as_ref(), span))
+            .unwrap_or_default(),
+        waste: variance.as_ref().and_then(|v| {
+            Some((
+                v["wasted_value_cents"].as_i64()?,
+                (-v["gap_value_cents"].as_i64()?).max(0),
+            ))
+        }),
+        regular_monthly: 0,
+        stores: match (&locations, &stores_now) {
+            (Some(l), Some(n)) => stores(l, n, stores_before.as_ref(), variance.as_ref()),
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -458,6 +732,101 @@ mod tests {
         ] {
             assert_eq!(asked(q), None, "{q}");
         }
+    }
+
+    #[test]
+    fn spending_flags_a_category_over_its_usual() {
+        // This week (7 days): transport 3,100 against a usual 1,400 a week (5,600 in 28 days).
+        let week = json!({"expenses": [
+            {"code": "5000", "name": "Cost of Goods Sold", "amount_cents": 9_000_000},
+            {"code": "6100", "name": "Rent", "amount_cents": 1_200_000},
+            {"code": "6300", "name": "Transport", "amount_cents": 310_000},
+            {"code": "6900", "name": "Snacks", "amount_cents": 20_000}
+        ]});
+        let base = json!({"expenses": [
+            {"code": "6100", "name": "Rent", "amount_cents": 4_800_000},
+            {"code": "6300", "name": "Transport", "amount_cents": 560_000},
+            {"code": "6900", "name": "Snacks", "amount_cents": 1_000}
+        ]});
+        let got = spent(&week, Some(&base), 7);
+        assert_eq!(got[0], ("Rent".to_string(), 1_200_000, None));
+        assert_eq!(got[1].0, "Transport");
+        assert!((got[1].2.unwrap() - 2.214).abs() < 0.01);
+        // Snacks went 80x but are under 5% of the spending: not news.
+        assert_eq!(got[2], ("Snacks".to_string(), 20_000, None));
+        assert!(
+            spent(&week, None, 7).iter().all(|x| x.2.is_none()),
+            "no history, no flags"
+        );
+    }
+
+    #[test]
+    fn stores_and_who_is_behind() {
+        let locations = json!([
+            {"id": "a", "name": "Bamburi", "kind": "store"},
+            {"id": "b", "name": "Nyali", "kind": "store"},
+            {"id": "w", "name": "Back store", "kind": "warehouse"}
+        ]);
+        let now = json!([
+            {"location_id": "a", "income_cents": 8_200_000, "net_income_cents": 900_000},
+            {"location_id": "b", "income_cents": 10_000_000, "net_income_cents": 1_500_000},
+            {"location_id": null, "income_cents": 50_000, "net_income_cents": 50_000}
+        ]);
+        let before = json!([
+            {"location_id": "a", "income_cents": 10_000_000},
+            {"location_id": "b", "income_cents": 9_500_000}
+        ]);
+        let variance = json!({"by_location": [
+            {"location_id": "a", "wasted_value_cents": 150_000, "gap_value_cents": -60_000},
+            {"location_id": "b", "wasted_value_cents": 20_000, "gap_value_cents": 5_000}
+        ]});
+        let st = stores(&locations, &now, Some(&before), Some(&variance));
+        assert_eq!(
+            st.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["Bamburi", "Nyali"]
+        );
+        assert_eq!((st[0].loss, st[1].loss), (210_000, 20_000));
+        assert_eq!(behind(&st, 0), (Some(-18), true));
+        assert_eq!(behind(&st, 1), (None, false));
+        assert!(
+            stores(&json!([locations[0]]), &now, None, None).is_empty(),
+            "one store: nothing to compare"
+        );
+
+        let f = Facts {
+            currency: "KES".into(),
+            stores: st,
+            waste: Some((170_000, 60_000)),
+            ..Facts::default()
+        };
+        assert_eq!(
+            render(&f, "en"),
+            "\n\nMoney\n\
+             Watch: waste KES 1,700 + counts short KES 600, check Inventory, Variance\n\
+             Bamburi: sales KES 82,000 (-18%) · profit KES 9,000\n  \
+             Bamburi is behind: sales -18% on the period before, stock lost KES 2,100\n\
+             Nyali: sales KES 100,000 (+5%) · profit KES 15,000"
+        );
+    }
+
+    #[test]
+    fn regular_bills_cover_the_plan_once() {
+        let f = Facts {
+            currency: "KES".into(),
+            stock_plan: Some([0, 0, 0]),
+            // Usual day: KES 100 out; regular bills KES 12,000 a month = 400 a day.
+            last_28: Some(Pnl {
+                sales: 0,
+                cost_of_goods: 0,
+                expenses: 280_000,
+            }),
+            regular_monthly: 1_200_000,
+            ..Facts::default()
+        };
+        assert_eq!(
+            render(&f, "en"),
+            "\n\nMoney\nPlan to spend: tomorrow ≈ KES 400 · this week ≈ KES 2,800 · this month ≈ KES 12,000"
+        );
     }
 
     fn pnl(sales: i64, cogs: i64, other: i64) -> Value {
@@ -510,6 +879,7 @@ mod tests {
             buy_now: vec![("Cooking oil".into(), 2, 50_000)],
             stock_plan: Some([700_000, 4_000_000, 16_000_000]),
             overstock: vec![("Candles".into(), "not_selling".into(), 150_000)],
+            ..Facts::default()
         };
         assert_eq!(
             render(&f, "en"),
