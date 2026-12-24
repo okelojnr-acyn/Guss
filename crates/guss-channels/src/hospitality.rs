@@ -56,6 +56,34 @@ pub fn parse(text: &str) -> Option<Ask> {
     Some(Ask::Portions((!dish.is_empty()).then(|| dish.to_string())))
 }
 
+/// "mpesa prompt table 4 0712 345 678", "send prompt for table 4 to
+/// +254712345678": the table and the payer's phone. Needs "prompt" (or
+/// "stk"), "table <name>" and a phone of 9-13 digits after the table.
+pub fn prompt_table(text: &str) -> Option<(String, String)> {
+    let t = text.to_lowercase();
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if !words
+        .iter()
+        .any(|w| w.trim_matches(|c: char| !c.is_alphanumeric()) == "prompt" || *w == "stk")
+    {
+        return None;
+    }
+    let at = words.iter().position(|w| *w == "table")?;
+    let table = words
+        .get(at + 1)?
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    let phone: String = words[at + 2..]
+        .iter()
+        .filter(|w| {
+            w.chars()
+                .all(|c| c.is_ascii_digit() || c == '+' || c == '-')
+        })
+        .flat_map(|w| w.chars().filter(|c| c.is_ascii_digit() || *c == '+'))
+        .collect();
+    let digits = phone.chars().filter(char::is_ascii_digit).count();
+    (!table.is_empty() && (9..=13).contains(&digits)).then(|| (table.to_string(), phone))
+}
+
 fn num(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
@@ -227,6 +255,26 @@ mod tests {
             "thanks",
         ] {
             assert_eq!(parse(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn table_prompt_needs_a_table_and_a_phone() {
+        assert_eq!(
+            prompt_table("mpesa prompt table 4 0712 345 678"),
+            Some(("4".into(), "0712345678".into()))
+        );
+        assert_eq!(
+            prompt_table("Send prompt for table T2 to +254712345678"),
+            Some(("t2".into(), "+254712345678".into()))
+        );
+        for q in [
+            "mpesa prompt table 4",
+            "table 4 two chai",
+            "prompt 0712345678",
+            "sold 4 chai 0712345678",
+        ] {
+            assert_eq!(prompt_table(q), None, "{q}");
         }
     }
 

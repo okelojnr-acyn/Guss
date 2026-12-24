@@ -466,6 +466,213 @@ async fn delivery(
     }
 }
 
+/// Has Friday send the guest at `table` the M-Pesa prompt for the open bill
+/// (the till's Paystack sale with Hospitality's bill_ref: paying closes the
+/// table), then watches it for three minutes; not paid -> cancelled.
+async fn table_prompt(
+    f: Arc<FridayClient>,
+    bot: Bot,
+    chat_id: ChatId,
+    token: String,
+    table: String,
+    phone: String,
+    currency: String,
+) -> String {
+    use crate::deliveries::name_key;
+    let title = format!("Table {}", table.to_uppercase());
+    let orders = match f.get(&token, "/api/hospitality/orders").await {
+        Ok(o) => o,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let want = name_key(&table);
+    let open: Vec<&serde_json::Value> = orders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| name_key(o["table_name"].as_str().unwrap_or("")) == want)
+        .collect();
+    let order = match open.as_slice() {
+        [o] => *o,
+        [] => return format!("No open bill for {title}."),
+        _ => return format!("{title} has more than one open bill; take payment at the till."),
+    };
+    let bill = match f
+        .get(
+            &token,
+            &format!(
+                "/api/hospitality/orders/{}/bill",
+                order["id"].as_str().unwrap_or("")
+            ),
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let amount_cents = order["total_cents"].as_i64().unwrap_or(0);
+    let body = serde_json::json!({
+        "channel": "guss",
+        "client_sale_id": format!("guss:table:{}", order["id"].as_str().unwrap_or("")),
+        "currency": currency,
+        "amount_cents": amount_cents,
+        "lines": bill["lines"],
+        "bill_ref": bill["bill_ref"],
+        "phone": &phone,
+    });
+    let started = match f
+        .post(&token, "/api/invoicing/pos/sales/pay-with-paystack", &body)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let invoice_id = started["invoice_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let amount = crate::properties::money(amount_cents, &currency);
+    let reply = format!(
+        "M-Pesa prompt for {amount} ({title}) sent to {phone}. Ask the guest to enter their M-Pesa PIN; I'll tell you when it's paid."
+    );
+    tokio::spawn(async move {
+        let status_path = format!("/api/invoicing/pos/sales/{invoice_id}/status");
+        for _ in 0..36 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            match f.get(&token, &status_path).await {
+                Ok(v) if v["status"] == "paid" => {
+                    let _ = send_text(&bot, chat_id, &format!("{title} paid by M-Pesa: {amount}."))
+                        .await;
+                    return;
+                }
+                Ok(v) if v["status"] == "void" => break,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't check a table prompt"),
+            }
+        }
+        let _ = f
+            .post(
+                &token,
+                &format!("/api/invoicing/pos/sales/{invoice_id}/cancel"),
+                &serde_json::json!({}),
+            )
+            .await;
+        let _ = send_text(
+            &bot,
+            chat_id,
+            &format!("No M-Pesa payment for {title}, so I cancelled the request (if they pay later, it's refunded). The bill is still open."),
+        )
+        .await;
+    });
+    reply
+}
+
+/// Has Friday send the tenant of `unit` the M-Pesa prompt for their oldest
+/// rent bill, then watches the bill for five minutes and says when it's paid.
+/// Not paid in time: the rent simply stays owed (nothing to cancel).
+async fn rent_prompt(
+    f: Arc<FridayClient>,
+    bot: Bot,
+    chat_id: ChatId,
+    token: String,
+    unit: String,
+) -> String {
+    use crate::deliveries::name_key;
+    use crate::friday::FridayError;
+    let fail = |e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => {
+            "Update Friday (Friday Host, Update) to send rent prompts.".to_string()
+        }
+        e => delivery_error(&unit, e),
+    };
+    let units = match f.get(&token, "/api/properties/units").await {
+        Ok(u) => u,
+        Err(e) => return fail(e),
+    };
+    let want = name_key(&unit);
+    let found: Vec<&serde_json::Value> = units
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| name_key(u["label"].as_str().unwrap_or("")) == want)
+        .collect();
+    let u = match found.as_slice() {
+        [u] => *u,
+        [] => return format!("No unit {unit} in Friday, Properties."),
+        _ => {
+            return format!(
+                "More than one unit is called {unit}; send the prompt from Friday, Rent."
+            );
+        }
+    };
+    let lease = &u["lease"];
+    if lease.is_null() {
+        return format!("{unit} is empty: no tenant to ask.");
+    }
+    let tenant = lease["tenant_name"]
+        .as_str()
+        .unwrap_or("the tenant")
+        .to_string();
+    let bills = match f
+        .get(&token, "/api/invoicing/invoices?source=properties")
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let Some(bill) = crate::properties::oldest_owed(&lease["id"], &bills) else {
+        return format!("{tenant} ({unit}) owes no rent.");
+    };
+    let id = bill["id"].as_str().unwrap_or_default().to_string();
+    let sent = match f
+        .post(
+            &token,
+            &format!("/api/invoicing/invoices/{id}/mpesa-prompt"),
+            &serde_json::json!({}),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let amount = crate::properties::money(
+        sent["amount_cents"].as_i64().unwrap_or(0),
+        sent["currency"].as_str().unwrap_or("KES"),
+    );
+    let to = sent["sent_to"]
+        .as_str()
+        .unwrap_or("their phone")
+        .to_string();
+    let reply = format!(
+        "M-Pesa prompt for {amount} sent to {tenant} ({unit}) on {to}. I'll tell you when it's paid."
+    );
+    tokio::spawn(async move {
+        let path = format!("/api/invoicing/invoices/{id}");
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            match f.get(&token, &path).await {
+                Ok(v) if v["status"] == "paid" || v["balance_cents"].as_i64() == Some(0) => {
+                    let _ = send_text(
+                        &bot,
+                        chat_id,
+                        &format!("{unit} rent paid by M-Pesa: {amount} ({tenant})."),
+                    )
+                    .await;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't check a rent prompt"),
+            }
+        }
+        let _ = send_text(
+            &bot,
+            chat_id,
+            &format!("No M-Pesa payment from {tenant} ({unit}) yet; the rent is still owed."),
+        )
+        .await;
+    });
+    reply
+}
+
 /// A hospitality or properties question, answered from Friday as the person
 /// asking. Empty when the business doesn't have that app (404): the model
 /// answers as before.
@@ -940,6 +1147,41 @@ where
     }
 
     // The hospitality and properties packs: read-only questions, no model.
+    // "send rent prompt to B3": the tenant's M-Pesa prompt for their oldest rent bill.
+    if let (Some(f), Some(unit)) = (
+        friday_arc.clone(),
+        msg.text().and_then(crate::properties::prompt_unit),
+    ) {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => rent_prompt(f, bot.clone(), chat_id, token, unit).await,
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
+    // "mpesa prompt table 4 0712 345 678": the table's bill to the guest's phone.
+    if let (Some(f), Some((table, phone))) = (
+        friday_arc.clone(),
+        msg.text().and_then(crate::hospitality::prompt_table),
+    ) {
+        let currency = orchestrator
+            .business()
+            .default_currency
+            .trim()
+            .to_uppercase();
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => {
+                table_prompt(f, bot.clone(), chat_id, token, table, phone, currency).await
+            }
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
     let hosp = msg.text().and_then(crate::hospitality::parse);
     let props = msg.text().and_then(crate::properties::parse);
     if let Some(f) = friday

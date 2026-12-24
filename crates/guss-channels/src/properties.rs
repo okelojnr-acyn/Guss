@@ -50,6 +50,37 @@ pub fn parse(text: &str) -> Option<Ask> {
     }
 }
 
+/// "send rent prompt to B3", "rent prompt B3", "prompt B3 for rent":
+/// the unit whose tenant gets the M-Pesa prompt. Needs both "prompt" and
+/// "rent"/"kodi" (a plain "M-Pesa prompt" is the till's basket), and the
+/// unit is a short code with a digit (never a phone number).
+pub fn prompt_unit(text: &str) -> Option<String> {
+    let t = text.to_lowercase();
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    if !(has("prompt") || has("stk")) || !(has("rent") || has("kodi")) {
+        return None;
+    }
+    words
+        .iter()
+        .rev()
+        .find(|w| w.len() <= 6 && w.chars().any(|c| c.is_ascii_digit()) && **w != "m-pesa")
+        .map(|w| w.to_uppercase())
+}
+
+/// A lease's oldest rent bill still owed.
+pub fn oldest_owed<'a>(lease_id: &Value, bills: &'a Value) -> Option<&'a Value> {
+    bills
+        .as_array()?
+        .iter()
+        .filter(|b| b["source"] == "properties" && b["source_ref"] == *lease_id)
+        .filter(|b| b["status"] == "sent" && b["balance_cents"].as_i64().unwrap_or(0) > 0)
+        .min_by_key(|b| b["due_at"].as_str().unwrap_or("").to_string())
+}
+
 fn unit_title(u: &Value) -> String {
     let label = u["label"].as_str().unwrap_or("?");
     match u["property_name"].as_str().filter(|s| !s.is_empty()) {
@@ -177,6 +208,29 @@ mod tests {
         ] {
             assert_eq!(parse(q), None, "{q}");
         }
+    }
+
+    #[test]
+    fn rent_prompt_needs_prompt_rent_and_a_unit() {
+        assert_eq!(prompt_unit("send rent prompt to B3"), Some("B3".into()));
+        assert_eq!(prompt_unit("Rent prompt b3"), Some("B3".into()));
+        assert_eq!(prompt_unit("prompt A12 for rent"), Some("A12".into()));
+        for q in [
+            "M-Pesa prompt",
+            "send mpesa prompt to 0712345678",
+            "rent prompt to 0712345678",
+            "B3 paid 25000 by mpesa",
+            "who hasn't paid rent",
+        ] {
+            assert_eq!(prompt_unit(q), None, "{q}");
+        }
+        let bills = json!([
+            {"source": "properties", "source_ref": "l1", "status": "sent", "balance_cents": 5, "due_at": "2026-12-05T00:00:00Z", "id": "new"},
+            {"source": "properties", "source_ref": "l1", "status": "sent", "balance_cents": 5, "due_at": "2026-11-05T00:00:00Z", "id": "old"},
+            {"source": "properties", "source_ref": "l1", "status": "paid", "balance_cents": 0, "due_at": "2026-10-05T00:00:00Z", "id": "paid"}
+        ]);
+        assert_eq!(oldest_owed(&json!("l1"), &bills).unwrap()["id"], "old");
+        assert!(oldest_owed(&json!("l2"), &bills).is_none());
     }
 
     #[test]
