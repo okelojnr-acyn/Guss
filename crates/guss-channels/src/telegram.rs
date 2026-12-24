@@ -181,7 +181,12 @@ where
         for update in updates {
             offset = offset.max(update.id.0 as i32 + 1);
 
-            if let UpdateKind::Message(msg) = update.kind {
+            let msg = match update.kind {
+                UpdateKind::Message(msg) => Some(msg),
+                UpdateKind::CallbackQuery(q) => tapped(&bot, q).await,
+                _ => None,
+            };
+            if let Some(msg) = msg {
                 let permit = semaphore
                     .clone()
                     .acquire_owned()
@@ -250,14 +255,19 @@ async fn pay_link<P, S>(
     user_id: i64,
     customer: &str,
     language: &str,
-) -> String
+) -> Result<String, String>
 where
     P: LlmProvider,
     S: Store,
 {
     let token = match friday.token_for(user_id).await {
         Ok(Some(t)) => t,
-        _ => return telegram_ux::link_first(language, &orchestrator.business().name),
+        _ => {
+            return Ok(telegram_ux::link_first(
+                language,
+                &orchestrator.business().name,
+            ));
+        }
     };
     let reply = match friday
         .post(
@@ -268,21 +278,30 @@ where
         .await
     {
         Ok(v) => v,
+        Err(crate::friday::FridayError::Status { status: 404, body }) => {
+            return Err(telegram_ux::paylink_failed(language, &friday_reason(&body)));
+        }
         Err(crate::friday::FridayError::Status { body, .. }) => {
-            return telegram_ux::paylink_failed(language, &friday_reason(&body));
+            return Ok(telegram_ux::paylink_failed(language, &friday_reason(&body)));
         }
         Err(crate::friday::FridayError::Forbidden(why)) => {
-            return telegram_ux::paylink_failed(language, &why);
+            return Ok(telegram_ux::paylink_failed(language, &why));
         }
         Err(e) => {
             tracing::warn!(error = %e, "couldn't get a pay link");
-            return telegram_ux::paylink_failed(language, "Friday didn't answer; try again");
+            return Ok(telegram_ux::paylink_failed(
+                language,
+                "Friday didn't answer; try again",
+            ));
         }
     };
     let (Some(reference), Some(url)) =
         (reply["reference"].as_str(), reply["redirect_url"].as_str())
     else {
-        return telegram_ux::paylink_failed(language, "Friday's answer was incomplete");
+        return Ok(telegram_ux::paylink_failed(
+            language,
+            "Friday's answer was incomplete",
+        ));
     };
     let who = reply["customer"].as_str().unwrap_or(customer);
     let owed = guss_core::money::CurrencyAmount::new(
@@ -299,7 +318,138 @@ where
     {
         tracing::warn!(error = %e, "couldn't keep the pay link note");
     }
-    telegram_ux::paylink_sent(language, who, &owed.to_string(), url)
+    Ok(telegram_ux::paylink_sent(
+        language,
+        who,
+        &owed.to_string(),
+        url,
+    ))
+}
+
+/// A tapped menu button, as the message its person would have typed (None
+/// when the button is forged, someone else's, used or stale: see
+/// telegram_menu). The tap is acknowledged either way so Telegram stops
+/// spinning.
+async fn tapped(bot: &Bot, q: teloxide::types::CallbackQuery) -> Option<Message> {
+    use teloxide::types::{MediaKind, MediaText, MessageKind};
+    let _ = bot.answer_callback_query(q.id.clone()).await;
+    let shown = q.message.as_ref()?.regular_message()?.clone();
+    let Some(command) = q
+        .data
+        .as_deref()
+        .and_then(|d| crate::telegram_menu::take(q.from.id.0 as i64, d))
+    else {
+        let _ = send_text(
+            bot,
+            shown.chat.id,
+            &telegram_ux::button_expired(&q.from.language_code.clone().unwrap_or_default()),
+        )
+        .await;
+        return None;
+    };
+    let mut msg = shown;
+    msg.from = Some(q.from);
+    let MessageKind::Common(common) = &mut msg.kind else {
+        return None;
+    };
+    common.media_kind = MediaKind::Text(MediaText {
+        text: command,
+        entities: Vec::new(),
+        link_preview_options: None,
+    });
+    Some(msg)
+}
+
+/// Who owes, as /paylink buttons (most owed first); with `typed`, only the
+/// names close to it ("did you mean"). No buttons when nobody matches.
+async fn who_owes(
+    friday: &FridayClient,
+    user_id: i64,
+    typed: Option<&str>,
+    language: &str,
+) -> (String, Option<teloxide::types::InlineKeyboardMarkup>) {
+    let Ok(Some(token)) = friday.token_for(user_id).await else {
+        return (telegram_ux::paylink_usage(language), None);
+    };
+    let debts = friday
+        .get(&token, "/api/invoicing/pos/debts")
+        .await
+        .unwrap_or_default();
+    let rows: Vec<(String, String)> = debts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let name = d["customer"].as_str().filter(|n| !n.is_empty())?;
+            let owed = crate::properties::money(
+                d["owed_cents"].as_i64().unwrap_or(0),
+                d["currency"].as_str().unwrap_or("KES"),
+            );
+            Some((name.to_string(), owed))
+        })
+        .collect();
+    let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let pick: Vec<&str> = match typed {
+        Some(t) => crate::telegram_menu::closest(t, &names),
+        None => names.iter().take(8).copied().collect(),
+    };
+    if pick.is_empty() {
+        return (
+            match typed {
+                Some(_) => telegram_ux::paylink_usage(language),
+                None => telegram_ux::nobody_owes(language),
+            },
+            None,
+        );
+    }
+    let items: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| pick.contains(&r.0.as_str()))
+        .map(|(n, owed)| (format!("{n} · {owed}"), format!("/paylink {n}")))
+        .collect();
+    let ask = match typed {
+        Some(t) => telegram_ux::did_you_mean(language, t),
+        None => telegram_ux::paylink_pick(language),
+    };
+    (ask, Some(crate::telegram_menu::keyboard(user_id, &items)))
+}
+
+/// Approve / Reject buttons for each void request this person may decide.
+async fn decide_buttons<P, S>(
+    orchestrator: &Orchestrator<P, S>,
+    actor: &Actor,
+    user_id: i64,
+    language: &str,
+) -> Option<teloxide::types::InlineKeyboardMarkup>
+where
+    P: LlmProvider,
+    S: Store,
+{
+    // shortcut: team leaders decide only their team's requests and this list isn't filtered by team, so they type /approve N; add requested_by_id to PendingVoid to give them buttons.
+    if !actor.role.can(guss_core::people::Action::DecideVoids)
+        || actor.role == guss_core::people::Role::TeamLeader
+    {
+        return None;
+    }
+    let pending = orchestrator.pending_void_list().await.ok()?;
+    let (yes, no) = telegram_ux::approve_reject(language);
+    let rows: Vec<Vec<teloxide::types::InlineKeyboardButton>> = pending
+        .iter()
+        .take(10)
+        .map(|p| {
+            vec![
+                teloxide::types::InlineKeyboardButton::callback(
+                    format!("{yes} #{}", p.number),
+                    crate::telegram_menu::offer(user_id, &format!("/approve {}", p.number)),
+                ),
+                teloxide::types::InlineKeyboardButton::callback(
+                    format!("{no} #{}", p.number),
+                    crate::telegram_menu::offer(user_id, &format!("/reject {}", p.number)),
+                ),
+            ]
+        })
+        .collect();
+    (!rows.is_empty()).then(|| teloxide::types::InlineKeyboardMarkup::new(rows))
 }
 
 /// Friday's {"detail": "..."} reason, or the body as it came.
@@ -1387,7 +1537,12 @@ where
                     .map_err(api)?,
                 None => telegram_ux::bad_report_window(&language),
             };
-            send_text(bot, chat_id, &reply).await?;
+            let periods = telegram_ux::report_periods(&language)
+                .into_iter()
+                .map(|(label, word)| (label.to_string(), format!("/report {word}")))
+                .collect::<Vec<_>>();
+            let buttons = crate::telegram_menu::keyboard(user_id, &periods);
+            send_guided(bot, chat_id, &reply, Some(buttons.into())).await?;
             return Ok(());
         }
         Some(Command::History) => {
@@ -1410,7 +1565,8 @@ where
         }
         Some(Command::Pending) => {
             let reply = orchestrator.pending_voids(&actor).await.map_err(api)?;
-            send_text(bot, chat_id, &reply).await?;
+            let buttons = decide_buttons(orchestrator, &actor, user_id, &language).await;
+            send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
             return Ok(());
         }
         Some(Command::Void(arg)) => {
@@ -1442,7 +1598,12 @@ where
         Some(Command::Approve(ref arg)) | Some(Command::Reject(ref arg)) => {
             let approve = matches!(command, Some(Command::Approve(_)));
             let Some((number, _)) = telegram_ux::number_and_rest(arg.as_deref()) else {
-                send_text(bot, chat_id, &telegram_ux::decide_usage(&language)).await?;
+                let buttons = decide_buttons(orchestrator, &actor, user_id, &language).await;
+                let reply = match &buttons {
+                    Some(_) => orchestrator.pending_voids(&actor).await.map_err(api)?,
+                    None => telegram_ux::decide_usage(&language),
+                };
+                send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
                 return Ok(());
             };
             if let Some(stop) = step_up_for_void(
@@ -1467,14 +1628,22 @@ where
             return Ok(());
         }
         Some(Command::PayLink(arg)) => {
-            let reply = match (arg.as_deref(), friday) {
-                (None, _) => telegram_ux::paylink_usage(&language),
-                (Some(_), None) => telegram_ux::link_unavailable(&language),
+            let (reply, buttons) = match (arg.as_deref(), friday) {
+                (_, None) => (telegram_ux::link_unavailable(&language), None),
+                (None, Some(f)) => who_owes(f, user_id, None, &language).await,
                 (Some(customer), Some(f)) => {
-                    pay_link(orchestrator, f, &actor, user_id, customer, &language).await
+                    match pay_link(orchestrator, f, &actor, user_id, customer, &language).await {
+                        Ok(reply) => (reply, None),
+                        // Not a customer who owes: the closest names, as buttons.
+                        Err(not_found) => {
+                            let (hint, buttons) =
+                                who_owes(f, user_id, Some(customer), &language).await;
+                            (if buttons.is_some() { hint } else { not_found }, buttons)
+                        }
+                    }
                 }
             };
-            send_text(bot, chat_id, &reply).await?;
+            send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
             return Ok(());
         }
         Some(Command::Print(arg)) => {
