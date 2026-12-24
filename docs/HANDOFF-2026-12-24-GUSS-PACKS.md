@@ -63,7 +63,72 @@ Order: "who hasn't paid" and "empty units" (read-only), then "log a request", th
 6. **Checks before pushing:** `cargo fmt --all` (after the last edit), `cargo clippy -p guss-channels --tests -j 2 --
    -D warnings`, `cargo test -p guss-channels --lib -j 2 -- <module>::` (the full suite OOMs on the 8 GB PC: CI runs it).
 
-## 5. Also open (not Guss)
+
+## 5. The owner's report: how the store(s) are doing (owner 2026-12-24)
+
+Owner's ask: the report should say **what sold, what the business spent, what it made in profit, what needs
+restocking, how much to plan to spend next (day, week, month), what it owes and is owed, and where not to spend**, for
+each store. Goal: the owner or manager knows how their store(s) are doing in one read.
+
+### What exists already (build on it, don't rebuild)
+- Guss `guss-insights::ReportData` (`crates/guss-insights/src/aggregate.rs`): revenue, expenses, stock bought,
+  `net_cash_basis`, `gross_margin` (from average cost), top/bottom sellers by quantity and revenue, low stock,
+  recurring revenue/expenses, invoices paid; `friday_report.rs` adds the tills' sales and Friday's stock.
+  Rendered by `guss-insights/src/render.rs`; scheduled by `guss-scheduler`; Friday asks for it at `GET /guss/report?window=`.
+- Friday: Inventory `GET /api/inventory/restock` (buy now/soon, days left, order quantity; #307/#316);
+  Accounting `GET /api/accounting/reports/profit-and-loss`, `/cash-flow`, `/by-location` (per store);
+  Invoicing `GET /api/invoicing/reports/ar-aging` (customers who owe, by age); Inventory purchase orders with
+  `paid_at` empty (what the business owes suppliers); Inventory `GET /variance` (waste + what counts found missing, #308).
+
+### The best shape (recommendation)
+One message, phone-sized, in the order an owner asks the questions. **Every number comes from code; advice comes from
+fixed rules and names the number behind it** (never a model inventing figures; the model may only phrase it, later).
+
+```
+Baraka General Stores · this week
+Made KES 18,400 profit on KES 96,000 sales (+12% on last week)
+
+Sold most: Maize flour 2 kg (KES 14,200), Sugar 1 kg, Bread · Slow: Candles, Exercise books
+Spent KES 61,000: stock 44,500 · rent 12,000 · transport 3,100 (2x your usual) · other 1,400
+Profit: sales 96,000 - cost of goods 62,000 = 34,000 gross; - expenses 15,600 = 18,400 (19%)
+Owed to you KES 7,610 (2 customers, 1 over 30 days: Pwani Builders) · You owe suppliers KES 12,300
+Buy now: Cooking oil 500 ml (2), Paraffin (10), Milk (30) ≈ KES 6,900
+Plan to spend: tomorrow ≈ KES 7,300 · this week ≈ KES 41,000 · this month ≈ KES 168,000 (you take in ≈ KES 13,700/day)
+Don't spend on: Sugar 2 kg (45 days of stock), Candles (sold 3 this month) · transport is up 2x: check it
+```
+Several stores: the same headline per store, then "Bamburi is behind: sales -18% on last week, waste KES 2,100".
+
+### The rules (deterministic; unit-test each with fixtures)
+- **Profit:** gross = sales - cost of goods sold (Friday's P&L when linked; else `gross_margin`); net = gross -
+  operating expenses (stock bought is not an expense twice: it becomes cost of goods when sold). Margin % = net / sales.
+  Compare with the previous same-length window ("+12% on last week").
+- **Spent:** expenses grouped by category; flag a category at **>1.5x its 4-week average** for the window ("2x your usual").
+- **Owed:** `ar-aging` totals and anyone over 30 days by name; unpaid supplier POs total.
+- **Buy now:** restock rows flagged `now`, with estimated cost = order quantity x cost.
+- **Plan to spend for H = 1, 7, 30 days:** stock = Σ over tracked products of max(0, daily x (H + lead) + safety -
+  on hand) x cost (the restock rule over a horizon: **add Friday `GET /api/inventory/restock/plan?days=H`** returning the
+  total and lines), + recurring expenses due in H (`recurring_expenses`), + average daily other expenses (28 days) x H.
+  Compare with average daily cash in (28 days) x H: "you take in ≈ X/day"; if the plan is more than cash in over H,
+  say "you'll be short by ≈ Y; buy the 'now' items first".
+- **Don't spend on:** overstock (days left > 45, or > shelf life for fresh) -> "don't reorder"; slow sellers (bottom by
+  quantity with stock on hand); expense categories flagged above; waste and count gaps from `/variance` over a threshold.
+- **Per store:** `/by-location` per store; "behind" = sales down > 15% on the previous window, or waste/gap above the
+  others.
+
+### Delivery
+- On request: "how are we doing", "report today/week/month", "habari ya biashara" (no model: fixed phrases, like restock).
+- Scheduled: daily at closing time (the business's time zone), weekly on Monday morning, monthly on the 1st
+  (`guss-scheduler`; the owner turns each on or off).
+- Money report = owner/admin/manager only (`tools.rs` least role Manager); staff keep their own totals.
+- Same content on Friday's My Store page later (one source: build it in Friday as `GET /api/accounting/reports/owner?window=`
+  if two places need it, and let Guss render it).
+
+### Order of work
+1. Friday `restock/plan?days=H` + tests. 2. Guss `ReportData` gains owed (ar-aging + unpaid POs), buy-now cost, spend
+plan, don't-spend lines, per-store; `render.rs` in the shape above (en + sw + id, like the rest). 3. The fixed phrases
+and scheduled sends. 4. Evals only if the model ever phrases it.
+
+## 6. Also open (not Guss)
 
 - Friday: the owner presses **Update** in Friday Host (everything #307-#318 waits on it).
 - Demo website for Baraka General Stores (Friday Host shop template, the 40 photographed products): in progress
