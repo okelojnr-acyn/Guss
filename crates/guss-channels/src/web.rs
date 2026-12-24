@@ -91,6 +91,7 @@ where
         .route("/api/voids", get(voids::<P, S>))
         .route("/api/voids/decide", post(decide::<P, S>))
         .route("/api/notify", post(notify::<P, S>))
+        .route("/api/access-changed", post(access_changed::<P, S>))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(state)
 }
@@ -260,6 +261,24 @@ where
             error(StatusCode::BAD_GATEWAY, "Telegram didn't take the message")
         }
     }
+}
+
+/// Friday: what people here may do changed (an app on or off, a role, a
+/// job). Guss reads each person's buttons again on their next message, so
+/// it never polls Friday for them. Same service token as /api/notify.
+async fn access_changed<P, S>(
+    State(state): State<Arc<AppState<P, S>>>,
+    headers: HeaderMap,
+) -> Response
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    if !token_ok(&state.token, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
+    }
+    crate::telegram::forget_all_packs();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn error(status: StatusCode, msg: &str) -> Response {

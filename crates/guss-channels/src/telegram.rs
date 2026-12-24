@@ -2253,6 +2253,19 @@ type PackCache = std::collections::HashMap<i64, (telegram_ux::Packs, std::time::
 static PACKS: std::sync::LazyLock<std::sync::Mutex<PackCache>> =
     std::sync::LazyLock::new(Default::default);
 
+/// How long a person's buttons are kept. Friday tells Guss when they change
+/// (POST /api/access-changed: an app, a role, a job), so this is only a
+/// safety net for a missed push, not a poll.
+const PACKS_KEPT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Friday says what people may do changed: everyone's buttons are read
+/// again on their next message.
+pub fn forget_all_packs() {
+    if let Ok(mut m) = PACKS.lock() {
+        m.clear();
+    }
+}
+
 /// Drops a person's kept packs (they just linked: read them again).
 fn forget_packs(chat: i64) {
     if let Ok(mut m) = PACKS.lock() {
@@ -2273,31 +2286,40 @@ async fn refresh_packs(friday: Option<&FridayClient>, actor: &Actor, chat: i64, 
     let fresh = PACKS
         .lock()
         .ok()
-        .and_then(|m| {
-            m.get(&chat)
-                .map(|p| p.1.elapsed() < std::time::Duration::from_secs(600))
-        })
+        .and_then(|m| m.get(&chat).map(|p| p.1.elapsed() < PACKS_KEPT))
         .unwrap_or(false);
     if fresh {
         return;
     }
     let money = actor.role.can(guss_core::people::Action::ReportWholeShop);
+    let mut read_at = std::time::Instant::now();
     let packs = match friday {
         // Standalone Guss: its own stock and the report, no Friday apps.
         None => telegram_ux::Packs::standalone(money),
         Some(f) => match f.token_for_actor(&actor.id).await {
             Ok(Some(token)) => match f.get(&token, "/orgs/me/permissions").await {
                 Ok(me) => telegram_ux::Packs::from_permissions(&me, money),
-                Err(_) => return, // keep what we had; try next time
+                Err(e) => {
+                    // Friday didn't say (a kernel from before Friday #334 refuses
+                    // Guss this route): what it knew, else the everyday buttons,
+                    // never none; asked again in a minute, not ten.
+                    tracing::warn!(error = %e, "couldn't read this person's permissions; keeping the everyday buttons");
+                    read_at = read_at
+                        .checked_sub(PACKS_KEPT - std::time::Duration::from_secs(60))
+                        .unwrap_or(read_at);
+                    PACKS
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&chat).map(|p| p.0))
+                        .filter(|p| p.sell || p.stock_in || p.parcels)
+                        .unwrap_or(telegram_ux::Packs::standalone(money))
+                }
             },
             _ => telegram_ux::Packs::standalone(money),
         },
     };
     if let Ok(mut m) = PACKS.lock() {
-        m.insert(
-            chat,
-            (packs, std::time::Instant::now(), language.to_string()),
-        );
+        m.insert(chat, (packs, read_at, language.to_string()));
     }
 }
 
@@ -2362,6 +2384,50 @@ async fn send_text(bot: &Bot, chat_id: ChatId, text: &str) -> Result<(), Telegra
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn friday_saying_access_changed_drops_the_kept_buttons() {
+        let owner = Actor::new("telegram:5151", "Owner", Role::Owner);
+        refresh_packs(None, &owner, 5151, "en").await;
+        assert!(packs_of(5151).sell, "kept after the first message");
+        forget_all_packs();
+        assert_eq!(
+            packs_of(5151),
+            telegram_ux::Packs::default(),
+            "read again on the next message"
+        );
+    }
+
+    #[tokio::test]
+    async fn buttons_never_vanish_when_friday_wont_say_what_someone_may_do() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/guss/svc/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"token": "tok", "expires_in": 600})),
+            )
+            .mount(&server)
+            .await;
+        // A Friday from before #334: Guss tokens reach app routes only.
+        Mock::given(method("GET"))
+            .and(path("/orgs/me/permissions"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(
+                    serde_json::json!({"error": "guss tokens only reach app routes"}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let friday = FridayClient::new(server.uri(), "fgs_key");
+        let owner = Actor::new("telegram:4242", "Owner", Role::Owner);
+        refresh_packs(Some(&friday), &owner, 4242, "en").await;
+        let p = packs_of(4242);
+        assert!(p.sell && p.stock_in, "the everyday buttons stay: {p:?}");
+        assert!(p.money, "an owner keeps How are we doing");
+    }
 
     #[tokio::test]
     async fn a_parcel_batch_says_what_happened_to_each() {
