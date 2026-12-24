@@ -12,6 +12,7 @@ pub mod items;
 mod journal_texts;
 pub mod metrics;
 pub mod orchestrator;
+pub mod owner_report;
 pub mod properties;
 pub mod receipts;
 pub mod restock;

@@ -1262,8 +1262,25 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         let mut invoices_paid = Vec::new();
         let mut paid_invoices = Vec::new();
         let mut note = String::new();
+        let mut money = String::new();
         // Linked to Friday: the tills, invoices paid and Friday's stock count too (plan 20.2 #5).
         if let Some((friday, token)) = self.friday_as(actor).await {
+            // Owners and managers also get the money section (profit, owed, spend plan).
+            if actor.role.can(Action::ReportWholeShop) {
+                let now = chrono::Utc::now();
+                let (first, last) = window.days_in(now, &self.business.timezone);
+                let tz: chrono_tz::Tz = self
+                    .business
+                    .timezone
+                    .trim()
+                    .parse()
+                    .unwrap_or(chrono_tz::UTC);
+                let today = now.with_timezone(&tz).date_naive();
+                let currency = self.business.default_currency.trim().to_uppercase();
+                let facts =
+                    crate::owner_report::read(friday, &token, &currency, first, last, today).await;
+                money = crate::owner_report::render(&facts, &self.business.language);
+            }
             let from = crate::friday_report::read(friday, &token, self.business.id, span).await;
             match from.till {
                 Ok(till) => events.extend(till),
@@ -1299,7 +1316,8 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             &title,
             &self.business.language,
             &self.business.timezone,
-        ) + &note)
+        ) + &money
+            + &note)
     }
 
     /// Friday and a token to act there as this person, when Guss is
