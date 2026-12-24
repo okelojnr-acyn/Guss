@@ -466,6 +466,64 @@ async fn delivery(
     }
 }
 
+/// A hospitality or properties question, answered from Friday as the person
+/// asking. Empty when the business doesn't have that app (404): the model
+/// answers as before.
+async fn pack_reply(
+    f: &FridayClient,
+    token: &str,
+    hosp: Option<crate::hospitality::Ask>,
+    props: Option<crate::properties::Ask>,
+) -> String {
+    use crate::friday::FridayError;
+    let fail = |app: &str, e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => String::new(),
+        FridayError::Forbidden(m) if m.contains("guss has no") => {
+            format!("Guss may not use {app} yet (Friday: Apps & integrations, Guss, {app}: read).")
+        }
+        e => delivery_error(app, e),
+    };
+    if let Some(ask) = hosp {
+        let menu = match f.get(token, "/api/hospitality/menu").await {
+            Ok(m) => m,
+            Err(e) => return fail("Hospitality", e),
+        };
+        // Without Inventory or open bills, portions are just unknown.
+        let products = f
+            .get(token, "/api/inventory/products")
+            .await
+            .unwrap_or_default();
+        let orders = f
+            .get(token, "/api/hospitality/orders")
+            .await
+            .unwrap_or_default();
+        return crate::hospitality::reply(&ask, &menu, &products, &orders);
+    }
+    match props {
+        Some(crate::properties::Ask::Empty) => match f.get(token, "/api/properties/units").await {
+            Ok(units) => crate::properties::vacant(&units),
+            Err(e) => fail("Properties", e),
+        },
+        Some(crate::properties::Ask::Unpaid) => {
+            let got = async {
+                Ok::<_, FridayError>((
+                    f.get(token, "/api/properties/leases").await?,
+                    f.get(token, "/api/properties/units").await?,
+                    f.get(token, "/api/invoicing/invoices?source=properties")
+                        .await?,
+                ))
+            };
+            match got.await {
+                Ok((leases, units, bills)) => {
+                    crate::properties::unpaid(&leases, &units, &bills, chrono::Utc::now())
+                }
+                Err(e) => fail("Properties", e),
+            }
+        }
+        None => String::new(),
+    }
+}
+
 fn delivery_error(code: &str, e: crate::friday::FridayError) -> String {
     match e {
         crate::friday::FridayError::Forbidden(m) if m.contains("guss has no") => {
@@ -664,7 +722,7 @@ where
         "currency": basket.currency,
         "amount_cents": basket.amount_cents,
         "lines": basket.lines,
-        "phone": phone,
+        "phone": &phone,
     });
     let started = match friday
         .post(&token, "/api/invoicing/pos/sales/pay-with-paystack", &body)
@@ -681,12 +739,15 @@ where
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let prompt = started["prompt"].as_str().unwrap_or("Sent.").to_string();
     let total = guss_core::money::CurrencyAmount::new(
         basket.amount_cents as f64 / 100.0,
         basket.currency.as_str(),
     );
-    let reply = say::sent(&prompt, &language);
+    let reply = match started["prompt"].as_str() {
+        // The same sale asked twice: Friday says it's still waiting.
+        Some(p) if p.starts_with("Already sent") => p.to_string(),
+        _ => say::sent(&phone, &total.to_string(), &language),
+    };
     tokio::spawn(async move {
         let status_path = format!("/api/invoicing/pos/sales/{invoice_id}/status");
         for _ in 0..36 {
@@ -869,6 +930,23 @@ where
                 Err(crate::friday::FridayError::Status { status: 404, .. }) => String::new(),
                 Err(e) => delivery_error("Restock", e),
             },
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        if !reply.is_empty() {
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+    }
+
+    // The hospitality and properties packs: read-only questions, no model.
+    let hosp = msg.text().and_then(crate::hospitality::parse);
+    let props = msg.text().and_then(crate::properties::parse);
+    if let Some(f) = friday
+        && (hosp.is_some() || props.is_some())
+    {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => pack_reply(f, &token, hosp, props).await,
             Ok(None) => telegram_ux::link_first(&language, &business_name),
             Err(_) => "Friday didn't answer; try again.".into(),
         };
