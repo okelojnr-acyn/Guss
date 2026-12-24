@@ -370,6 +370,13 @@ impl FridayClient {
         *self.people.lock().await = None;
     }
 
+    /// Drops every kept token. Friday bakes Guss's access and the person's
+    /// role into each token (10 minutes); after Friday says access changed,
+    /// the next request asks for a fresh one instead of using the old rights.
+    pub async fn forget_tokens(&self) {
+        self.tokens.lock().await.clear();
+    }
+
     /// `refresh` for someone not in the list (they may have just linked),
     /// at most once per `gap`: a stranger messaging the bot over and over
     /// can't make every message ask Friday. True if it refreshed.

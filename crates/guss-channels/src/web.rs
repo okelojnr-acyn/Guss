@@ -278,6 +278,11 @@ where
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
     crate::telegram::forget_all_packs();
+    // Tokens and the people list carry the old roles and access: fetch fresh ones.
+    if let Some(f) = state.orchestrator.friday() {
+        f.forget_tokens().await;
+        f.refresh().await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

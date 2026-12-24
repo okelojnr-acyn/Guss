@@ -715,16 +715,21 @@ async fn parcels(
     let mut lines = Vec::with_capacity(codes.len());
     for (code, _) in codes {
         let body = serde_json::json!({"code": code, "action": action});
-        lines.push(match friday.post(token, "/api/fleets/parcels/scan", &body).await {
-            Ok(_) => format!("{code}: {done}"),
-            Err(crate::friday::FridayError::Forbidden(m)) if m.contains("guss has no") => {
-                return "Guss may not use Fleets yet (Friday: Apps & integrations, Guss, Fleets: write).".into();
-            }
-            Err(crate::friday::FridayError::Forbidden(m) | crate::friday::FridayError::Status { body: m, .. }) => {
-                format!("{code}: not done, {}", friday_reason(&m))
-            }
-            Err(e) => format!("{code}: not done, {e}"),
-        });
+        lines.push(
+            match friday.post(token, "/api/fleets/parcels/scan", &body).await {
+                Ok(_) => format!("{code}: {done}"),
+                Err(crate::friday::FridayError::Forbidden(m)) if no_access(&m).is_some() => {
+                    return no_access(&m).unwrap_or_default();
+                }
+                Err(
+                    crate::friday::FridayError::Forbidden(m)
+                    | crate::friday::FridayError::Status { body: m, .. },
+                ) => {
+                    format!("{code}: not done, {}", friday_reason(&m))
+                }
+                Err(e) => format!("{code}: not done, {e}"),
+            },
+        );
     }
     lines.join("\n")
 }
@@ -1050,9 +1055,6 @@ async fn pack_reply(
     use crate::friday::FridayError;
     let fail = |app: &str, e: FridayError| match e {
         FridayError::Status { status: 404, .. } => String::new(),
-        FridayError::Forbidden(m) if m.contains("guss has no") => {
-            format!("Guss may not use {app} yet (Friday: Apps & integrations, Guss, {app}: read).")
-        }
         e => delivery_error(app, e),
     };
     if let Some(ask) = hosp {
@@ -1096,10 +1098,39 @@ async fn pack_reply(
     }
 }
 
+/// Friday refusing Guss for an app ("guss has no write access to
+/// hospitality (...)"): which app and what Guss needs, in the owner's words.
+/// It used to say "Fleets" for every app (seen 2026-12-24).
+fn no_access(friday_says: &str) -> Option<String> {
+    let rest = friday_says.split("guss has no ").nth(1)?;
+    let mut words = rest.split_whitespace();
+    let need = words.next()?; // read | write
+    if words.next()? != "access" || words.next()? != "to" {
+        return None;
+    }
+    let app: String = words
+        .next()?
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let mut name = app.clone();
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let what = if need == "write" {
+        "change things in"
+    } else {
+        "read"
+    };
+    Some(format!(
+        "Guss may not {what} {name} yet. The owner allows it in Friday: Apps & integrations, Guss, {name}: {need}."
+    ))
+}
+
 fn delivery_error(code: &str, e: crate::friday::FridayError) -> String {
     match e {
-        crate::friday::FridayError::Forbidden(m) if m.contains("guss has no") => {
-            "Guss may not use Fleets yet (Friday: Apps & integrations, Guss, Fleets: write).".into()
+        crate::friday::FridayError::Forbidden(ref m) if no_access(m).is_some() => {
+            no_access(m).unwrap_or_default()
         }
         crate::friday::FridayError::Forbidden(m)
         | crate::friday::FridayError::Status { body: m, .. } => {
@@ -2427,6 +2458,23 @@ mod tests {
         let p = packs_of(4242);
         assert!(p.sell && p.stock_in, "the everyday buttons stay: {p:?}");
         assert!(p.money, "an owner keeps How are we doing");
+    }
+
+    #[test]
+    fn a_refusal_names_the_app_and_what_guss_needs() {
+        assert_eq!(
+            no_access("guss has no write access to hospitality (an admin sets it in Friday: Integrations, Guss)").as_deref(),
+            Some("Guss may not change things in Hospitality yet. The owner allows it in Friday: Apps & integrations, Guss, Hospitality: write.")
+        );
+        assert_eq!(
+            no_access("guss has no read access to inventory (an admin sets it in Friday: Integrations, Guss)").as_deref(),
+            Some("Guss may not read Inventory yet. The owner allows it in Friday: Apps & integrations, Guss, Inventory: read.")
+        );
+        assert_eq!(no_access("view-only members can't change anything"), None);
+        let refused = crate::friday::FridayError::Forbidden(
+            "guss has no write access to fleets (...)".into(),
+        );
+        assert!(delivery_error("WB-1", refused).contains("Fleets: write"));
     }
 
     #[tokio::test]
