@@ -364,6 +364,121 @@ async fn parcels(
     lines.join("\n")
 }
 
+/// A delivery command, run in Friday Fleets as the person who sent it
+/// (their own Friday token: Fleets checks who may do what).
+async fn delivery(
+    friday: &FridayClient,
+    actor: &Actor,
+    cmd: crate::deliveries::Command,
+    language: &str,
+    business: &str,
+) -> String {
+    use crate::deliveries::{Command, name_key};
+    let token = match friday.token_for_actor(&actor.id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return telegram_ux::link_first(language, business),
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't get a Friday token for a delivery");
+            return "Friday didn't answer; try again.".into();
+        }
+    };
+    let find = |code: &str| format!("/api/fleets/parcels?code={code}");
+    match cmd {
+        Command::Scan { code, action } => parcels(friday, &token, action, &[(code, 1.0)]).await,
+        Command::Where { code } => match friday.get(&token, &find(&code)).await {
+            Ok(v) => match v.as_array().and_then(|a| a.first()) {
+                Some(p) => {
+                    let status = match p["status"].as_str().unwrap_or("") {
+                        "out_for_delivery" => "out for delivery",
+                        "delivered" => "delivered",
+                        "returned" => "returned",
+                        _ => "received, not out yet",
+                    };
+                    let with = p["holder_email"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|h| format!(", with {h}"))
+                        .unwrap_or_default();
+                    let to = p["destination"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!(" (to {d})"))
+                        .unwrap_or_default();
+                    format!("{code}: {status}{with}{to}")
+                }
+                None => format!("No parcel {code} that you can see."),
+            },
+            Err(e) => delivery_error(&code, e),
+        },
+        Command::Assign { code, driver } => {
+            let parcel = match friday.get(&token, &find(&code)).await {
+                Ok(v) => v.as_array().and_then(|a| a.first()).cloned(),
+                Err(e) => return delivery_error(&code, e),
+            };
+            let Some(parcel) = parcel else {
+                return format!("No parcel {code} that you can see.");
+            };
+            let members = friday
+                .get(&token, "/orgs/members")
+                .await
+                .unwrap_or_default();
+            let want = name_key(&driver);
+            let drivers: Vec<&serde_json::Value> = members
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|m| {
+                            m["perms"]
+                                .as_array()
+                                .is_some_and(|p| p.iter().any(|x| x == "logistics"))
+                        })
+                        .filter(|m| {
+                            let n = name_key(m["full_name"].as_str().unwrap_or(""));
+                            !want.is_empty() && (n == want || n.starts_with(&want))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let [d] = drivers.as_slice() else {
+                return if drivers.is_empty() {
+                    format!(
+                        "No driver called {driver}. Drivers are people with the logistics job in Friday, People."
+                    )
+                } else {
+                    format!("More than one driver matches {driver}; use their full name.")
+                };
+            };
+            let body = serde_json::json!({
+                "user_id": d["user_id"], "email": d["email"], "name": d["full_name"],
+            });
+            let path = format!(
+                "/api/fleets/parcels/{}/assign",
+                parcel["id"].as_str().unwrap_or("")
+            );
+            match friday.post(&token, &path, &body).await {
+                Ok(_) => format!(
+                    "{code}: assigned to {}; they've been told.",
+                    d["full_name"].as_str().unwrap_or(&driver)
+                ),
+                Err(e) => delivery_error(&code, e),
+            }
+        }
+    }
+}
+
+fn delivery_error(code: &str, e: crate::friday::FridayError) -> String {
+    match e {
+        crate::friday::FridayError::Forbidden(m) if m.contains("guss has no") => {
+            "Guss may not use Fleets yet (Friday: Apps & integrations, Guss, Fleets: write).".into()
+        }
+        crate::friday::FridayError::Forbidden(m)
+        | crate::friday::FridayError::Status { body: m, .. } => {
+            format!("{code}: not done, {}", friday_reason(&m))
+        }
+        e => format!("{code}: not done, {e}"),
+    }
+}
+
 fn friday_reason(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -736,6 +851,14 @@ where
         telegram_ux::apply_manager_menu(bot, chat_id, &language, role).await;
     }
     let api = |e: crate::OrchestratorError| TelegramError::Api(e.to_string());
+
+    // The deliveries pack (docs/SKILL-PACKS.md): "delivered WB-1042",
+    // "where is WB-12", "assign WB-12 to Otieno", read without the model.
+    if let (Some(f), Some(cmd)) = (friday, msg.text().and_then(crate::deliveries::parse)) {
+        let reply = delivery(f, &actor, cmd, &language, &business_name).await;
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
 
     // A code from the scan page (plan 16.3).
     if let Some(data) = msg.web_app_data() {

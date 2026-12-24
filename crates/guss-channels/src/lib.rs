@@ -3,6 +3,7 @@ pub mod step_up;
 
 pub mod basket;
 pub mod cli;
+pub mod deliveries;
 pub mod friday;
 pub mod friday_report;
 pub mod friday_sync;
