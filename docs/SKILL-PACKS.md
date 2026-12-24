@@ -15,8 +15,8 @@ stock, expenses, debts, today's totals) is always on.
 | Core | Invoicing, Inventory | sold / bought / spent / returned / paid debt, "how many X left", "today" | live (model) |
 | Deliveries | Fleets | "delivered WB-1042", "picked up parcel 12", "WB-3 returned", "where is WB-12", "assign WB-12 to Otieno"; the scan page's Parcels | **live (no model), 2026-12-24** |
 | Restock | Inventory | "what should I buy?", "nini ninunue", "low stock" (Inventory `GET /restock`) | **live (no model), 2026-12-24** |
-| Hospitality | Hospitality | "what's sold out", "pilau portions left", "portions left", "mpesa prompt table 4 0712 345 678" (the bill to the guest's phone; paying closes the table) (`hospitality.rs`); next: "mark pilau finished", "table 4 two chai" | **questions live (no model), 2026-12-24** |
-| Properties | Properties | "who hasn't paid rent", "nani hajalipa kodi", "which units are empty", "send rent prompt to B3" (Friday `POST /invoices/{id}/mpesa-prompt`, FRI #320) (`properties.rs`); next: "log a leak in B3", "B3 paid 25000" | **questions live (no model), 2026-12-24** |
+| Hospitality | Hospitality | "what's sold out", "pilau portions left", "portions left", "mpesa prompt table 4 0712 345 678" (the bill to the guest's phone; paying closes the table) (`hospitality.rs`); "pilau finished" / "pilau back on" (asks Yes/No first, `pack_writes.rs`); next: "table 4 two chai" | **questions live (no model), 2026-12-24** |
+| Properties | Properties | "who hasn't paid rent", "nani hajalipa kodi", "which units are empty", "send rent prompt to B3" (Friday `POST /invoices/{id}/mpesa-prompt`, FRI #320) (`properties.rs`); "log a leak in B3", "B3 paid 25000 by mpesa" (asks Yes/No first, oldest bill first, never more than owed) | **questions live (no model), 2026-12-24** |
 
 ## Two ways a pack is read
 

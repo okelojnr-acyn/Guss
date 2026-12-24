@@ -60,6 +60,44 @@ pub fn take(user: i64, data: &str) -> Option<String> {
     (e.until > Instant::now()).then_some(e.command)
 }
 
+/// (user, action, until) per key.
+type Stash = HashMap<String, (i64, serde_json::Value, Instant)>;
+static STASH: LazyLock<Mutex<Stash>> = LazyLock::new(Default::default);
+
+/// Keeps a resolved action waiting for `user`'s Yes; the key goes in
+/// "/yes <key>" and "/no <key>" buttons.
+pub fn stash(user: i64, action: serde_json::Value) -> String {
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    let now = Instant::now();
+    if let Ok(mut m) = STASH.lock() {
+        m.retain(|_, e| e.2 > now);
+        if m.len() >= MAX_ENTRIES {
+            m.clear();
+        }
+        m.insert(key.clone(), (user, action, now + TTL));
+    }
+    key
+}
+
+/// The action behind "/yes <key>", once, for the user it was asked of.
+pub fn claim(user: i64, key: &str) -> Option<serde_json::Value> {
+    let mut m = STASH.lock().ok()?;
+    if m.get(key.trim())?.0 != user {
+        return None;
+    }
+    let (_, action, until) = m.remove(key.trim())?;
+    (until > Instant::now()).then_some(action)
+}
+
+/// Yes / No under a question; Yes runs the stashed action, No drops it.
+pub fn confirm(user: i64, action: serde_json::Value, yes: &str, no: &str) -> InlineKeyboardMarkup {
+    let key = stash(user, action);
+    InlineKeyboardMarkup::new([vec![
+        InlineKeyboardButton::callback(yes, offer(user, &format!("/yes {key}"))),
+        InlineKeyboardButton::callback(no, offer(user, &format!("/no {key}"))),
+    ]])
+}
+
 /// One button per row: (label, command to run).
 pub fn keyboard(user: i64, items: &[(String, String)]) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(items.iter().map(|(label, command)| {
@@ -134,6 +172,15 @@ mod tests {
         assert_eq!(take(42, &data), None, "used once");
         assert_eq!(take(42, "m:forged"), None);
         assert_eq!(take(42, "/paylink Juma"), None);
+    }
+
+    #[test]
+    fn a_stashed_action_is_claimed_once_by_its_user() {
+        let key = stash(42, serde_json::json!({"kind": "rent"}));
+        assert_eq!(claim(7, &key), None);
+        assert_eq!(claim(42, &key), Some(serde_json::json!({"kind": "rent"})));
+        assert_eq!(claim(42, &key), None);
+        assert_eq!(claim(42, "made-up"), None);
     }
 
     #[test]

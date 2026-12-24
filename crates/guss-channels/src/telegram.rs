@@ -360,6 +360,221 @@ async fn tapped(bot: &Bot, q: teloxide::types::CallbackQuery) -> Option<Message>
     Some(msg)
 }
 
+/// Looks a pack write up in Friday and says what it will do, with the
+/// action to run on Yes. Err("") when the business doesn't have the app.
+async fn prepare_write(
+    f: &FridayClient,
+    token: &str,
+    w: crate::pack_writes::Write,
+    actor: &Actor,
+) -> Result<(String, serde_json::Value), String> {
+    use crate::deliveries::name_key;
+    use crate::friday::FridayError;
+    use crate::pack_writes::Write;
+    use serde_json::json;
+    let fail = |app: &str, e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => String::new(),
+        e => delivery_error(app, e),
+    };
+    let unit_of = |units: &serde_json::Value, unit: &str| -> Result<serde_json::Value, String> {
+        let want = name_key(unit);
+        let found: Vec<&serde_json::Value> = units
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|u| name_key(u["label"].as_str().unwrap_or("")) == want)
+            .collect();
+        match found.as_slice() {
+            [u] => Ok((*u).clone()),
+            [] => Err(format!("No unit {unit} in Friday, Properties.")),
+            _ => Err(format!(
+                "More than one unit is called {unit}; do it in Friday, Properties."
+            )),
+        }
+    };
+    match w {
+        Write::Dish { dish, on } => {
+            let menu = f
+                .get(token, "/api/hospitality/menu")
+                .await
+                .map_err(|e| fail("Hospitality", e))?;
+            let want = name_key(&dish);
+            let all: Vec<&serde_json::Value> = menu.as_array().into_iter().flatten().collect();
+            let exact: Vec<&&serde_json::Value> = all
+                .iter()
+                .filter(|m| name_key(m["name"].as_str().unwrap_or("")) == want)
+                .collect();
+            let starts: Vec<&&serde_json::Value> = all
+                .iter()
+                .filter(|m| name_key(m["name"].as_str().unwrap_or("")).starts_with(&want))
+                .collect();
+            let hits = if exact.len() == 1 { exact } else { starts };
+            let item = match hits.as_slice() {
+                [m] => (**m).clone(),
+                [] => return Err(format!("No dish called {dish} on the menu.")),
+                more => {
+                    let names: Vec<&str> = more.iter().filter_map(|m| m["name"].as_str()).collect();
+                    return Err(format!(
+                        "More than one dish matches {dish}: {}. Say the full name.",
+                        names.join(", ")
+                    ));
+                }
+            };
+            let name = item["name"].as_str().unwrap_or(&dish).to_string();
+            if item["available"] == on {
+                return Err(if on {
+                    format!("{name} is already on the menu.")
+                } else {
+                    format!("{name} is already off the menu.")
+                });
+            }
+            let mut body = item.clone();
+            body["available"] = json!(on);
+            let q = if on {
+                format!("Put {name} back on the menu?")
+            } else {
+                format!("Mark {name} as finished (off the menu and the website)?")
+            };
+            Ok((
+                q,
+                json!({"kind": "dish", "id": item["id"], "name": name, "on": on, "body": body}),
+            ))
+        }
+        Write::Repair { unit, what } => {
+            let units = f
+                .get(token, "/api/properties/units")
+                .await
+                .map_err(|e| fail("Properties", e))?;
+            let u = unit_of(&units, &unit)?;
+            let tenant = u["lease"]["tenant_name"]
+                .as_str()
+                .unwrap_or(&actor.name)
+                .to_string();
+            let mut what = what;
+            if let Some(c) = what.get(0..1) {
+                what = c.to_uppercase() + &what[1..];
+            }
+            let body = json!({
+                "kind": "repair", "unit_id": u["id"], "name": tenant,
+                "phone": u["lease"]["tenant_phone"].as_str().unwrap_or(""),
+                "note": format!("{what} (logged by {} on Guss)", actor.name),
+            });
+            Ok((
+                format!("Log a repair for {unit}: {what}?"),
+                json!({"kind": "repair", "unit": unit, "what": what, "body": body}),
+            ))
+        }
+        Write::RentPaid {
+            unit,
+            amount_cents,
+            method,
+        } => {
+            let units = f
+                .get(token, "/api/properties/units")
+                .await
+                .map_err(|e| fail("Properties", e))?;
+            let u = unit_of(&units, &unit)?;
+            if u["lease"].is_null() {
+                return Err(format!("{unit} is empty: no tenant to record rent for."));
+            }
+            let tenant = u["lease"]["tenant_name"]
+                .as_str()
+                .unwrap_or("the tenant")
+                .to_string();
+            let bills = f
+                .get(token, "/api/invoicing/invoices?source=properties")
+                .await
+                .map_err(|e| fail("Invoicing", e))?;
+            let owed = crate::pack_writes::owed_bills(&u["lease"]["id"], &bills);
+            let total: i64 = owed.iter().map(|b| b.1).sum();
+            let money = |c: i64| crate::properties::money(c, "KES");
+            if total == 0 {
+                return Err(format!("{tenant} ({unit}) owes no rent."));
+            }
+            let Some(pays) = crate::pack_writes::spread(&owed, amount_cents) else {
+                return Err(format!(
+                    "{tenant} ({unit}) owes {}; record that much or less.",
+                    money(total)
+                ));
+            };
+            let how = match method.as_str() {
+                "mpesa" => "M-Pesa",
+                "bank" => "bank",
+                "card" => "card",
+                _ => "cash",
+            };
+            Ok((
+                format!(
+                    "Record {} rent from {tenant} ({unit}) by {how}? They'll owe {} after.",
+                    money(amount_cents),
+                    money(total - amount_cents)
+                ),
+                json!({"kind": "rent", "unit": unit, "tenant": tenant, "method": method,
+                       "amount": money(amount_cents), "pays": pays}),
+            ))
+        }
+    }
+}
+
+/// Runs a confirmed pack write as the person who said Yes.
+async fn do_write(f: &FridayClient, token: &str, a: &serde_json::Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    match a["kind"].as_str() {
+        Some("dish") => {
+            let path = format!("/api/hospitality/menu/{}", s("id"));
+            let body = serde_json::to_vec(&a["body"]).unwrap_or_default();
+            match f.put_bytes(token, &path, "application/json", body).await {
+                Ok(_) if a["on"] == true => format!("{} is back on the menu.", s("name")),
+                Ok(_) => format!(
+                    "{} is off the menu (and the website) until you say it's back on.",
+                    s("name")
+                ),
+                Err(e) => delivery_error(&s("name"), e),
+            }
+        }
+        Some("repair") => match f.post(token, "/api/properties/requests", &a["body"]).await {
+            Ok(_) => format!(
+                "Logged for {}: {}. It's in Friday, Properties, Requests.",
+                s("unit"),
+                s("what")
+            ),
+            Err(e) => delivery_error(&s("unit"), e),
+        },
+        Some("rent") => {
+            let mut done = 0;
+            for p in a["pays"].as_array().into_iter().flatten() {
+                let (Some(id), Some(cents)) = (p[0].as_str(), p[1].as_i64()) else {
+                    continue;
+                };
+                let body = serde_json::json!({"amount_cents": cents, "method": a["method"]});
+                if let Err(e) = f
+                    .post(
+                        token,
+                        &format!("/api/invoicing/invoices/{id}/payments"),
+                        &body,
+                    )
+                    .await
+                {
+                    // Say what landed, so nothing is recorded twice by trying again.
+                    return format!(
+                        "{}: recorded {done} of the bills, then {}",
+                        s("unit"),
+                        delivery_error("rent", e)
+                    );
+                }
+                done += 1;
+            }
+            format!(
+                "Recorded {} rent from {} ({}).",
+                s("amount"),
+                s("tenant"),
+                s("unit")
+            )
+        }
+        _ => "That button has expired. Send it again.".into(),
+    }
+}
+
 /// Who owes, as /paylink buttons (most owed first); with `typed`, only the
 /// names close to it ("did you mean"). No buttons when nobody matches.
 async fn who_owes(
@@ -1307,6 +1522,29 @@ where
         return Ok(());
     }
 
+    // Pack writes ("pilau finished", "log a leak in B3", "B3 paid 25000"): ask first.
+    if let (Some(f), Some(w)) = (friday, msg.text().and_then(crate::pack_writes::parse)) {
+        let asked = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => prepare_write(f, &token, w, &actor).await,
+            Ok(None) => Err(telegram_ux::link_first(&language, &business_name)),
+            Err(_) => Err("Friday didn't answer; try again.".into()),
+        };
+        match asked {
+            Ok((question, action)) => {
+                let (yes, no) = telegram_ux::yes_no(&language);
+                let buttons = crate::telegram_menu::confirm(user_id, action, yes, no);
+                send_guided(bot, chat_id, &question, Some(buttons.into())).await?;
+                return Ok(());
+            }
+            // An app the business doesn't have: the model answers as before.
+            Err(reply) if reply.is_empty() => {}
+            Err(reply) => {
+                send_text(bot, chat_id, &reply).await?;
+                return Ok(());
+            }
+        }
+    }
+
     // "send rent prompt to B3": the tenant's M-Pesa prompt for their oldest rent bill.
     if let (Some(f), Some(unit)) = (
         friday_arc.clone(),
@@ -1679,6 +1917,23 @@ where
             let reply = match telegram_ux::number_and_rest(arg.as_deref()) {
                 None => telegram_ux::retry_usage(&language),
                 Some((number, _)) => orchestrator.resend(&actor, number).await.map_err(api)?,
+            };
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+        Some(Command::Confirm(ref key)) | Some(Command::Cancel(ref key)) => {
+            let yes = matches!(command, Some(Command::Confirm(_)));
+            let action = key
+                .as_deref()
+                .and_then(|k| crate::telegram_menu::claim(user_id, k));
+            let reply = match (action, friday, yes) {
+                (None, _, _) => telegram_ux::button_expired(&language),
+                (Some(_), _, false) => telegram_ux::dropped_write(&language),
+                (Some(_), None, true) => telegram_ux::link_unavailable(&language),
+                (Some(a), Some(f), true) => match f.token_for(user_id).await {
+                    Ok(Some(token)) => do_write(f, &token, &a).await,
+                    _ => telegram_ux::link_first(&language, &business_name),
+                },
             };
             send_text(bot, chat_id, &reply).await?;
             return Ok(());
