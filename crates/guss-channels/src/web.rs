@@ -225,8 +225,9 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
+    // A business the shared Guss hasn't started yet has no void requests.
     let Some(o) = state.books(&headers).await else {
-        return not_started();
+        return Json(serde_json::json!({ "requests": [] })).into_response();
     };
     match o.pending_void_list().await {
         Ok(requests) => Json(serde_json::json!({ "requests": requests })).into_response(),
