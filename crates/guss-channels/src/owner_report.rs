@@ -96,8 +96,63 @@ pub struct Facts {
     pub waste: Option<(i64, i64)>,
     /// Regular bills recorded in Guss, per month (rent, salaries).
     pub regular_monthly: i64,
+    /// Each regular bill with when it was last paid, for exact due dates.
+    pub bills: Vec<Bill>,
+    /// The business's today, for those dates.
+    pub today: Option<NaiveDate>,
     /// Each store's window, when there are two or more.
     pub stores: Vec<Store>,
+}
+
+/// A regular bill (a recurring expense recorded in Guss): it falls due one
+/// interval after it was last paid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bill {
+    pub label: String,
+    pub amount: i64,
+    pub every: guss_core::domain::RecurrenceInterval,
+    pub last_paid: NaiveDate,
+}
+
+impl Bill {
+    fn after(&self, d: NaiveDate) -> NaiveDate {
+        use guss_core::domain::RecurrenceInterval::*;
+        match self.every {
+            Daily => d + chrono::Days::new(1),
+            Weekly => d + chrono::Days::new(7),
+            // The 31st falls on the month's last day (chrono clamps).
+            Monthly => d.checked_add_months(chrono::Months::new(1)).unwrap_or(d),
+        }
+    }
+
+    /// Each due date in [today, today + days); one already past counts today.
+    pub fn due(&self, today: NaiveDate, days: i64) -> Vec<NaiveDate> {
+        let end = today + chrono::Days::new(days.max(0) as u64);
+        let mut next = self.after(self.last_paid);
+        let mut out = Vec::new();
+        if next < today {
+            out.push(today); // overdue: owed now, once
+            while next < today {
+                next = self.after(next);
+            }
+            if next == today {
+                next = self.after(next);
+            }
+        }
+        while next < end && out.len() < 400 {
+            out.push(next);
+            next = self.after(next);
+        }
+        out
+    }
+}
+
+/// What the regular bills will take over [today, today + days).
+pub fn bills_due(bills: &[Bill], today: NaiveDate, days: i64) -> i64 {
+    bills
+        .iter()
+        .map(|b| b.amount * b.due(today, days).len() as i64)
+        .sum()
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -448,9 +503,16 @@ pub fn render(f: &Facts, language: &str) -> String {
     }
     if let Some(stock) = f.stock_plan {
         let daily_out = f.last_28.map_or(0, |p| p.expenses / 28);
-        // A usual day already holds the regular bills when Friday books them;
-        // the larger of the two covers them once, never twice.
-        let running = |days: i64| (daily_out * days).max(f.regular_monthly * days / 30);
+        // With the bills' dates: each bill on its day, plus the rest of a usual
+        // day (Guss's bills reach Friday's books, so the usual day holds their
+        // share once). Without dates: the larger of the two, never both.
+        let running = |days: i64| match f.today.filter(|_| !f.bills.is_empty()) {
+            Some(today) => {
+                let other = (daily_out - f.regular_monthly / 30).max(0);
+                bills_due(&f.bills, today, days) + other * days
+            }
+            None => (daily_out * days).max(f.regular_monthly * days / 30),
+        };
         let plan = |i: usize, days: i64| stock[i] + running(days);
         let mut s = format!(
             "{} {} ≈ {} · {} ≈ {} · {} ≈ {}",
@@ -496,6 +558,38 @@ pub fn render(f: &Facts, language: &str) -> String {
             }
         }
         out.push(s);
+    }
+    if let Some(today) = f.today {
+        let mut due: Vec<(NaiveDate, &Bill)> = f
+            .bills
+            .iter()
+            .filter_map(|b| b.due(today, 30).first().map(|d| (*d, b)))
+            .collect();
+        due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.label.cmp(&b.1.label)));
+        if !due.is_empty() {
+            let items: Vec<String> = due
+                .iter()
+                .take(6)
+                .map(|(d, b)| {
+                    let when = if *d == today {
+                        pick(language, "today", "hari ini", "leo").to_string()
+                    } else {
+                        d.format("%-d %b").to_string()
+                    };
+                    format!("{} {} ({when})", b.label, m(b.amount))
+                })
+                .collect();
+            out.push(format!(
+                "{} {}",
+                pick(
+                    language,
+                    "Bills due:",
+                    "Tagihan jatuh tempo:",
+                    "Bili zinazodaiwa:"
+                ),
+                items.join(", ")
+            ));
+        }
     }
     if !f.overstock.is_empty() {
         let why = |w: &str| match w {
@@ -705,6 +799,8 @@ pub async fn read(
             ))
         }),
         regular_monthly: 0,
+        bills: Vec::new(),
+        today: None,
         stores: match (&locations, &stores_now) {
             (Some(l), Some(n)) => stores(l, n, stores_before.as_ref(), variance.as_ref()),
             _ => Vec::new(),
@@ -806,6 +902,85 @@ mod tests {
              Bamburi: sales KES 82,000 (-18%) · profit KES 9,000\n  \
              Bamburi is behind: sales -18% on the period before, stock lost KES 2,100\n\
              Nyali: sales KES 100,000 (+5%) · profit KES 15,000"
+        );
+    }
+
+    #[test]
+    fn bills_fall_due_one_interval_after_they_were_paid() {
+        use guss_core::domain::RecurrenceInterval::*;
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let rent = Bill {
+            label: "Rent".into(),
+            amount: 1_200_000,
+            every: Monthly,
+            last_paid: d("2026-12-01"),
+        };
+        assert_eq!(rent.due(d("2026-12-24"), 1), Vec::<NaiveDate>::new());
+        assert_eq!(rent.due(d("2026-12-24"), 30), [d("2027-01-01")]);
+        assert_eq!(
+            rent.due(d("2027-01-01"), 1),
+            [d("2027-01-01")],
+            "rent day itself"
+        );
+        // Not paid since October: owed today, then next due on 1 Jan.
+        let late = Bill {
+            last_paid: d("2026-10-01"),
+            ..rent.clone()
+        };
+        assert_eq!(
+            late.due(d("2026-12-24"), 30),
+            [d("2026-12-24"), d("2027-01-01")]
+        );
+        let jan31 = Bill {
+            last_paid: d("2027-01-31"),
+            ..rent.clone()
+        };
+        assert_eq!(
+            jan31.due(d("2027-02-01"), 30),
+            [d("2027-02-28")],
+            "the month's last day"
+        );
+        let wages = Bill {
+            label: "Wages".into(),
+            amount: 300_000,
+            every: Weekly,
+            last_paid: d("2026-12-19"),
+        };
+        assert_eq!(wages.due(d("2026-12-24"), 7), [d("2026-12-26")]);
+        assert_eq!(
+            bills_due(&[rent, wages], d("2026-12-24"), 30),
+            1_200_000 + 4 * 300_000
+        );
+    }
+
+    #[test]
+    fn rent_day_counts_the_rent_tomorrow() {
+        use guss_core::domain::RecurrenceInterval::Monthly;
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let f = Facts {
+            currency: "KES".into(),
+            stock_plan: Some([0, 0, 0]),
+            // A usual day: KES 500 out, KES 400 of it the rent's share.
+            last_28: Some(Pnl {
+                sales: 0,
+                cost_of_goods: 0,
+                expenses: 1_400_000,
+            }),
+            regular_monthly: 1_200_000,
+            bills: vec![Bill {
+                label: "Rent".into(),
+                amount: 1_200_000,
+                every: Monthly,
+                last_paid: d("2026-12-01"),
+            }],
+            today: Some(d("2026-12-31")),
+            ..Facts::default()
+        };
+        // Tomorrow: 100 other + nothing due (rent is 1 Jan, tomorrow is today+1 excluded).
+        assert_eq!(
+            render(&f, "en"),
+            "\n\nMoney\nPlan to spend: tomorrow ≈ KES 100 · this week ≈ KES 12,700 · this month ≈ KES 15,000\n\
+             Bills due: Rent KES 12,000 (1 Jan)"
         );
     }
 
