@@ -860,6 +860,24 @@ where
         return Ok(());
     }
 
+    // The restock pack: "what should I buy?" from Friday Inventory's list.
+    if let (Some(f), Some(true)) = (friday, msg.text().map(crate::restock::is_restock_question)) {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => match f.get(&token, "/api/inventory/restock").await {
+                Ok(rows) => crate::restock::reply(&rows),
+                // An Inventory from before the restock list: the model answers as before.
+                Err(crate::friday::FridayError::Status { status: 404, .. }) => String::new(),
+                Err(e) => delivery_error("Restock", e),
+            },
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        if !reply.is_empty() {
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+    }
+
     // A code from the scan page (plan 16.3).
     if let Some(data) = msg.web_app_data() {
         let reply = scanned(

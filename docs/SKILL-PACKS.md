@@ -14,7 +14,7 @@ stock, expenses, debts, today's totals) is always on.
 |---|---|---|---|
 | Core | Invoicing, Inventory | sold / bought / spent / returned / paid debt, "how many X left", "today" | live (model) |
 | Deliveries | Fleets | "delivered WB-1042", "picked up parcel 12", "WB-3 returned", "where is WB-12", "assign WB-12 to Otieno"; the scan page's Parcels | **live (no model), 2026-12-24** |
-| Restock | Inventory | "what should I buy?" (Inventory `GET /restock`) | next |
+| Restock | Inventory | "what should I buy?", "nini ninunue", "low stock" (Inventory `GET /restock`) | **live (no model), 2026-12-24** |
 | Hospitality | Hospitality | "table 4 two chai", "what's sold out", "pilau portions left" | after |
 | Properties | Properties | "who hasn't paid rent", "log a leak in B3" | after |
 
