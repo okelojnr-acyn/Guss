@@ -1303,21 +1303,25 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
         add_invoice_payments(&mut report, &invoices_paid);
         report.paid_invoices = paid_invoices;
         // The money section, with Guss's own regular bills in the spend plan.
-        let money = money
-            .map(|mut facts| {
-                facts.regular_monthly = report
-                    .recurring_expenses
+        let money = match money {
+            Some(mut facts) => {
+                facts.bills = self.regular_bills(actor, &facts.currency).await?;
+                facts.regular_monthly = facts
+                    .bills
                     .iter()
-                    .filter(|l| {
-                        l.monthly_amount
-                            .currency
-                            .eq_ignore_ascii_case(&facts.currency)
-                    })
-                    .map(|l| l.monthly_amount.amount.minor_units)
+                    .map(|b| (b.amount as f64 * b.every.monthly_factor()) as i64)
                     .sum();
+                let tz: chrono_tz::Tz = self
+                    .business
+                    .timezone
+                    .trim()
+                    .parse()
+                    .unwrap_or(chrono_tz::UTC);
+                facts.today = Some(Utc::now().with_timezone(&tz).date_naive());
                 crate::owner_report::render(&facts, &self.business.language)
-            })
-            .unwrap_or_default();
+            }
+            None => String::new(),
+        };
         if from_friday_stock {
             // Guss's own stock count is stale once Friday keeps stock.
             report.declining_no_threshold.clear();
@@ -1334,6 +1338,59 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             &self.business.timezone,
         ) + &money
             + &note)
+    }
+
+    /// The regular bills (recurring expenses in `currency`) paid in the last
+    /// 62 days, the latest payment of each label, for their next due dates.
+    async fn regular_bills(
+        &self,
+        actor: &Actor,
+        currency: &str,
+    ) -> Result<Vec<crate::owner_report::Bill>, OrchestratorError> {
+        let now = Utc::now();
+        let tz: chrono_tz::Tz = self
+            .business
+            .timezone
+            .trim()
+            .parse()
+            .unwrap_or(chrono_tz::UTC);
+        let events = self
+            .counted_events(actor, (now - chrono::Duration::days(62), now))
+            .await?;
+        let mut latest: std::collections::HashMap<String, crate::owner_report::Bill> =
+            std::collections::HashMap::new();
+        for e in events {
+            let BusinessEvent::Expense(x) = e else {
+                continue;
+            };
+            let Some(r) = x.recurring.as_ref() else {
+                continue;
+            };
+            if !x.amount.currency.eq_ignore_ascii_case(currency) {
+                continue;
+            }
+            let label = if r.label.trim().is_empty() {
+                x.description.clone()
+            } else {
+                r.label.clone()
+            };
+            let paid = x.occurred_at.with_timezone(&tz).date_naive();
+            let bill = crate::owner_report::Bill {
+                label: label.clone(),
+                amount: x.amount.amount.minor_units,
+                every: r.interval,
+                last_paid: paid,
+            };
+            match latest.get(&label.to_lowercase()) {
+                Some(b) if b.last_paid >= paid => {}
+                _ => {
+                    latest.insert(label.to_lowercase(), bill);
+                }
+            }
+        }
+        let mut out: Vec<_> = latest.into_values().collect();
+        out.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(out)
     }
 
     /// Friday and a token to act there as this person, when Guss is
