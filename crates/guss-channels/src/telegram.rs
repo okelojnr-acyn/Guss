@@ -2242,7 +2242,14 @@ where
         &orchestrator.just_saved_pay_back(&conversation_key).await,
     );
 
-    send_text(bot, chat_id, &reply_text).await?;
+    // "Which soda?": the products as buttons; a tap answers as if typed.
+    match orchestrator.product_choices(&conversation_key).await {
+        Some(choices) => {
+            let markup = crate::telegram_menu::keyboard(user_id, &choices);
+            send_guided(bot, chat_id, &reply_text, Some(markup.into())).await?;
+        }
+        None => send_text(bot, chat_id, &reply_text).await?,
+    }
 
     if let Some(tts) = &voice.tts {
         match tts.synthesize(&reply_text).await {

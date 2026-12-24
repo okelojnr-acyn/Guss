@@ -954,6 +954,13 @@ fn account_id(accounts: &[Value], code: &str) -> Result<String, Failure> {
         .ok_or_else(|| permanent(format!("Accounting has no account {code}")))
 }
 
+/// A product the business still sells: a removed (archived) one is never
+/// matched, so a removed duplicate can't come back. Friday's product list
+/// leaves archived ones out (Friday #344); this guards an older Friday too.
+pub fn active_product(p: &Value) -> bool {
+    p.get("archived").and_then(Value::as_bool) != Some(true)
+}
+
 /// The Inventory product with this name (any spelling Guss treats as the
 /// same item), created if Friday doesn't have it yet: its id and its tax
 /// type ("" for the business default).
@@ -969,9 +976,10 @@ async fn find_or_create_product(
     let wanted = normalize_name(name);
     let products = friday.products(token).await?;
     if let Some(found) = products.as_array().into_iter().flatten().find(|p| {
-        p.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| normalize_name(n) == wanted)
+        active_product(p)
+            && p.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| normalize_name(n) == wanted)
     }) {
         let tax_code = found
             .get("tax_code")

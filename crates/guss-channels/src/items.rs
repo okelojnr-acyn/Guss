@@ -253,8 +253,126 @@ pub fn unit_question_text(q: &UnitQuestion, language: &str) -> String {
     }
 }
 
+/// How a typed item name ("soda") meets the business's products in Friday.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProductMatch {
+    /// The same product (case, plural, punctuation aside): Friday's spelling.
+    Exact(String),
+    /// Not exactly one product: the person picks from these (closest first,
+    /// at most six; maybe none), or adds it as new. Never picked silently.
+    Ask(Vec<String>),
+}
+
+/// Most products offered as buttons in one question.
+pub const MAX_PRODUCT_CHOICES: usize = 6;
+
+/// Matches a typed item name against product names. "soda" with "Soda 500
+/// ml" and "Soda 300 ml" asks which (even with only one of them: "soda"
+/// alone doesn't say which size); "Sooda" offers the near spellings.
+pub fn match_product(typed: &str, products: &[&str]) -> ProductMatch {
+    let want = normalize_name(typed);
+    if want.is_empty() {
+        return ProductMatch::Ask(Vec::new());
+    }
+    if let Some(p) = products.iter().find(|p| normalize_name(p) == want) {
+        return ProductMatch::Exact((*p).to_string());
+    }
+    // Every typed word starts a word of the product: "soda" -> "Soda 500 ml",
+    // "milk 500" -> "Fresh milk 500 ml". Fewer extra words first.
+    let typed_words: Vec<String> = want.split_whitespace().map(str::to_string).collect();
+    let mut partial: Vec<(usize, &str)> = products
+        .iter()
+        .filter_map(|p| {
+            let words: Vec<String> = normalize_name(p)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            typed_words
+                .iter()
+                .all(|t| {
+                    words
+                        .iter()
+                        .any(|w| w.starts_with(t.as_str()) || singular(w) == *t)
+                })
+                .then_some((words.len(), *p))
+        })
+        .collect();
+    partial.sort();
+    let mut out: Vec<String> = partial.into_iter().map(|(_, p)| p.to_string()).collect();
+    // Then near spellings ("Sooda", "suger").
+    for p in crate::telegram_menu::closest(typed, products) {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    }
+    out.truncate(MAX_PRODUCT_CHOICES);
+    ProductMatch::Ask(out)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{ProductMatch, match_product};
+
+    #[test]
+    fn a_product_name_matches_exactly_or_asks_never_guesses() {
+        let products = [
+            "Soda 500 ml",
+            "Soda 300 ml",
+            "Sugar 1 kg",
+            "Fresh milk 500 ml",
+            "Eggs",
+            "Bread",
+        ];
+        // Same product, any case or plural: Friday's spelling, no question.
+        assert_eq!(
+            match_product("eggs", &products),
+            ProductMatch::Exact("Eggs".into())
+        );
+        assert_eq!(
+            match_product("BREADS", &products),
+            ProductMatch::Exact("Bread".into())
+        );
+        assert_eq!(
+            match_product("soda 500 ML", &products),
+            ProductMatch::Exact("Soda 500 ml".into())
+        );
+        // Incomplete: which one (smaller names first), never the first one silently.
+        assert_eq!(
+            match_product("soda", &products),
+            ProductMatch::Ask(vec!["Soda 300 ml".into(), "Soda 500 ml".into()])
+        );
+        assert_eq!(
+            match_product("milk", &products),
+            ProductMatch::Ask(vec!["Fresh milk 500 ml".into()])
+        );
+        // Even one candidate is asked: "soda" alone doesn't say the size.
+        assert_eq!(
+            match_product("soda", &["Soda 500 ml"]),
+            ProductMatch::Ask(vec!["Soda 500 ml".into()])
+        );
+        // A typo offers the near spelling.
+        assert_eq!(
+            match_product("suger", &products),
+            ProductMatch::Ask(vec!["Sugar 1 kg".into()])
+        );
+        // Nothing like it: no choices, the person adds it or retypes.
+        assert_eq!(
+            match_product("paraffin", &products),
+            ProductMatch::Ask(vec![])
+        );
+        assert_eq!(match_product("", &products), ProductMatch::Ask(vec![]));
+    }
+
+    #[test]
+    fn at_most_six_choices() {
+        let many: Vec<String> = (1..=9).map(|i| format!("Juice {i}00 ml")).collect();
+        let names: Vec<&str> = many.iter().map(String::as_str).collect();
+        match match_product("juice", &names) {
+            ProductMatch::Ask(v) => assert_eq!(v.len(), 6),
+            other => panic!("{other:?}"),
+        }
+    }
+
     use super::*;
     use chrono::Utc;
     use guss_core::domain::{Sale, SourceChannel, StockUpdate};

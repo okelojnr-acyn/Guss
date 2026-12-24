@@ -85,7 +85,18 @@ enum Question {
     Outlier,
     /// "Who paid for fuel? 1 the business, 2 you (pay you back)."
     WhoPaid,
+    /// "Which soda?" Friday has no product of exactly that name.
+    Product(ProductQuestion),
 }
+
+/// An item name that isn't exactly one of the business's products.
+struct ProductQuestion {
+    typed: String,
+    options: Vec<String>,
+}
+
+/// Answers that add the typed name as a new product.
+const NEW_PRODUCT_WORDS: &[&str] = &["new", "add", "add new", "new product", "baru", "mpya"];
 
 #[derive(Debug, Error)]
 pub enum OrchestratorError {
@@ -243,6 +254,11 @@ pub struct Orchestrator<P: LlmProvider, S: Store> {
     /// Friday, for step-up checks on large returns (plan 16.4); None
     /// without Friday (nothing to check against).
     step_up: Option<Arc<crate::friday::FridayClient>>,
+    /// Item names someone chose to add as new products (normalised), so
+    /// they aren't asked again before the sync creates them in Friday.
+    // shortcut: in memory; after a restart such a name is asked once more
+    // only if the sync hasn't created it in Friday yet.
+    new_products: Mutex<std::collections::HashSet<String>>,
     metrics: crate::metrics::Metrics,
 }
 
@@ -257,6 +273,7 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             held: Mutex::new(HashMap::new()),
             scanned: Mutex::new(HashMap::new()),
             step_up: None,
+            new_products: Mutex::new(std::collections::HashSet::new()),
             metrics: crate::metrics::Metrics::default(),
         }
     }
@@ -419,6 +436,27 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                         return self.prepare(actor, conversation_key, events, &home).await;
                     }
                     dropped_note = Some(texts::who_paid_dropped(language));
+                }
+                Question::Product(q) => {
+                    let pick = trimmed
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| q.options.get(n.wrapping_sub(1)))
+                        .or_else(|| q.options.iter().find(|o| o.to_lowercase() == trimmed))
+                        .cloned();
+                    let mut events = h.events;
+                    if let Some(product) = pick {
+                        rename_item(&mut events, &q.typed, &product);
+                        return self.prepare(actor, conversation_key, events, &home).await;
+                    }
+                    if NEW_PRODUCT_WORDS.contains(&trimmed.as_str()) {
+                        self.new_products
+                            .lock()
+                            .await
+                            .insert(items::normalize_name(&q.typed));
+                        return self.prepare(actor, conversation_key, events, &home).await;
+                    }
+                    dropped_note = Some(texts::product_dropped(&q.typed, language));
                 }
                 Question::Unit(q) => {
                     if let Some(count) = items::parse_count(&trimmed) {
@@ -595,6 +633,13 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
                 self.hold(conversation_key, events, Question::WhoPaid).await;
                 return Ok(reply);
             }
+        }
+
+        if let Some(q) = self.product_question(actor, &mut events).await {
+            let reply = texts::product_question(&q.typed, &q.options, language);
+            self.hold(conversation_key, events, Question::Product(q))
+                .await;
+            return Ok(reply);
         }
 
         let catalog = self.catalog().await?;
@@ -799,6 +844,69 @@ impl<P: LlmProvider, S: Store> Orchestrator<P, S> {
             r.returns = Some(sale.id);
         }
         Ok(None)
+    }
+
+    /// With Friday linked: each sold or stocked item becomes Friday's
+    /// spelling of the same product; the first that isn't exactly one
+    /// product is asked about (never guessed, never a silent new product).
+    /// Friday unreachable: nothing is asked; the sync matches names later.
+    async fn product_question(
+        &self,
+        actor: &Actor,
+        events: &mut [BusinessEvent],
+    ) -> Option<ProductQuestion> {
+        let friday = self.step_up.as_ref()?;
+        let token = friday.token_for_actor(&actor.id).await.ok()??;
+        let list = friday.products(&token).await.ok()?;
+        let names: Vec<&str> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| crate::friday_sync::active_product(p))
+            .filter_map(|p| p.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        let added = self.new_products.lock().await.clone();
+        for event in events.iter_mut() {
+            let name = match event {
+                BusinessEvent::Sale(s) => &mut s.item_name,
+                BusinessEvent::StockUpdate(u) => &mut u.item_name,
+                _ => continue,
+            };
+            if added.contains(&items::normalize_name(name)) {
+                continue;
+            }
+            match items::match_product(name, &names) {
+                items::ProductMatch::Exact(product) => *name = product,
+                items::ProductMatch::Ask(options) => {
+                    return Some(ProductQuestion {
+                        typed: name.clone(),
+                        options,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The buttons for an open "which product?" question: each product,
+    /// then add-as-new, then cancel; each sends its words as the reply.
+    pub async fn product_choices(&self, conversation_key: &str) -> Option<Vec<(String, String)>> {
+        let held = self.held.lock().await;
+        let Question::Product(q) = &held.get(conversation_key)?.question else {
+            return None;
+        };
+        let language = self.business.language.as_str();
+        let mut out: Vec<(String, String)> = q
+            .options
+            .iter()
+            .map(|o| (o.clone(), o.to_lowercase()))
+            .collect();
+        out.push((
+            texts::add_new_product_button(&q.typed, language),
+            "new".to_string(),
+        ));
+        out.push((texts::cancel_button(language), "no".to_string()));
+        Some(out)
     }
 
     async fn hold(&self, conversation_key: &str, events: Vec<BusinessEvent>, question: Question) {
@@ -2014,6 +2122,21 @@ fn currency_question(foreign: &[String], home: &str, language: &str) -> String {
     }
 }
 
+/// The chosen product's name on every sale or stock line that said `typed`.
+fn rename_item(events: &mut [BusinessEvent], typed: &str, product: &str) {
+    let typed = items::normalize_name(typed);
+    for event in events.iter_mut() {
+        let name = match event {
+            BusinessEvent::Sale(s) => &mut s.item_name,
+            BusinessEvent::StockUpdate(u) => &mut u.item_name,
+            _ => continue,
+        };
+        if items::normalize_name(name) == typed {
+            *name = product.to_string();
+        }
+    }
+}
+
 fn currency_cancelled_reply(language: &str) -> String {
     match language {
         "id" => "Dibatalkan, tidak ada yang disimpan.".to_string(),
@@ -2458,6 +2581,107 @@ This month: 1 "
             .await
             .unwrap();
         assert!(linked.contains(": 0"), "{linked}");
+    }
+
+    /// Linked to Friday, an item that isn't exactly one product is asked
+    /// about before anything is saved: pick one (button or number), add it
+    /// as new, or cancel. An exact name takes Friday's spelling unasked.
+    #[tokio::test]
+    async fn a_vague_item_name_asks_which_product_before_saving() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/guss/svc/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"token": "t", "expires_in": 600})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/inventory/products"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "p1", "name": "Soda 500 ml"},
+                {"id": "p2", "name": "Soda 300 ml"},
+                {"id": "p3", "name": "Eggs"},
+                {"id": "p4", "name": "soda", "archived": true}
+            ])))
+            .mount(&server)
+            .await;
+        let sale = |item: &str| json!({"events": [{"kind": "sale", "item_name": item, "quantity": 2.0, "unit_price_major": 50.0}]});
+        let replies = [sale("soda"), sale("EGGS"), sale("paraffin"), sale("soda")];
+        let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+        let business = BusinessProfile {
+            id: Uuid::new_v4(),
+            name: "Duka".into(),
+            default_currency: "KES".into(),
+            language: "en".into(),
+            timezone: "UTC".into(),
+        };
+        let o = Orchestrator::new(
+            Nlu::new(QueueProvider(std::sync::Mutex::new(replies.into())), "en"),
+            store,
+            business,
+        )
+        .with_step_up(Arc::new(crate::friday::FridayClient::new(
+            server.uri(),
+            "fgs_key",
+        )));
+        let boss = Actor::new("telegram:5", "Boss", guss_core::people::Role::Owner);
+        let say = |text: &'static str| {
+            let (o, boss) = (&o, &boss);
+            async move {
+                o.handle_message_as(boss, "chat", SourceChannel::Telegram, text)
+                    .await
+                    .unwrap()
+            }
+        };
+        let saved = || async { o.store.journal(o.business.id, 10).await.unwrap() };
+
+        // "soda": which one? Nothing saved; the buttons are the two sizes, new, cancel.
+        let asked = say("sold 2 soda at 50").await;
+        assert!(
+            asked.contains("Which \"soda\"?") && asked.contains("1. Soda 300 ml"),
+            "{asked}"
+        );
+        assert!(saved().await.is_empty());
+        let buttons: Vec<String> = o
+            .product_choices("chat")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.0)
+            .collect();
+        assert_eq!(
+            buttons,
+            ["Soda 300 ml", "Soda 500 ml", "New product: soda", "Cancel"]
+        );
+        // A tap sends the product's name: saved under Friday's name.
+        say("soda 500 ml").await;
+        let j = saved().await;
+        assert_eq!(j.len(), 1);
+        // Guss keeps names in its lower-case form; the sync matches Friday's "Soda 500 ml".
+        assert!(
+            format!("{:?}", j[0]).contains("item_name: \"soda 500 ml\""),
+            "{:?}",
+            j[0]
+        );
+        assert!(o.product_choices("chat").await.is_none());
+
+        // An exact name, any case: Friday's spelling, no question.
+        say("sold 2 eggs at 50").await;
+        assert_eq!(saved().await.len(), 2);
+
+        // Nothing like it: asked; "new" adds it under the typed name.
+        let asked = say("sold 2 paraffin at 50").await;
+        assert!(asked.contains("isn't one of your products"), "{asked}");
+        say("new").await;
+        assert_eq!(saved().await.len(), 3);
+
+        // Cancel saves nothing.
+        say("sold 2 soda at 50").await;
+        say("no").await;
+        assert_eq!(saved().await.len(), 3);
     }
 
     #[tokio::test]
