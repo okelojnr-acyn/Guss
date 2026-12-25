@@ -297,14 +297,19 @@ where
         }
         Err(e) => {
             tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
-            send_text(
-                bot,
-                msg.chat.id,
-                &telegram_ux::friday_unreachable(&language),
-            )
-            .await?;
+            send_text(bot, msg.chat.id, &who_failed(&language, &e)).await?;
             Ok(())
         }
+    }
+}
+
+/// What to say when Friday couldn't say who someone works for: the business
+/// is paused (unpaid in Friday Host: Friday answers 402), or Friday is away.
+fn who_failed(language: &str, err: &str) -> String {
+    if err.contains("answered 402") {
+        telegram_ux::business_paused(language)
+    } else {
+        telegram_ux::friday_unreachable(language)
     }
 }
 
@@ -333,7 +338,7 @@ where
             Ok(None) => telegram_ux::switch_refused(language),
             Err(e) => {
                 tracing::warn!(error = %e, "shared Guss: couldn't switch business");
-                telegram_ux::friday_unreachable(language)
+                who_failed(language, &e.to_string())
             }
         };
         return send_text(bot, chat, &reply).await;
@@ -365,7 +370,7 @@ where
         Ok(None) => send_text(bot, chat, &telegram_ux::shared_link_first(language)).await,
         Err(e) => {
             tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
-            send_text(bot, chat, &telegram_ux::friday_unreachable(language)).await
+            send_text(bot, chat, &who_failed(language, &e.to_string())).await
         }
     }
 }
@@ -2670,6 +2675,13 @@ async fn send_text(bot: &Bot, chat_id: ChatId, text: &str) -> Result<(), Telegra
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_paused_business_is_told_why_not_that_friday_is_down() {
+        let paused = super::who_failed("en", r#"Friday answered 402: {"code":"suspended"}"#);
+        assert!(paused.contains("paused"), "{paused}");
+        let away = super::who_failed("en", "Friday couldn't be reached: timeout");
+        assert!(!away.contains("paused"), "{away}");
+    }
 
     #[tokio::test]
     async fn friday_saying_access_changed_drops_the_kept_buttons() {
