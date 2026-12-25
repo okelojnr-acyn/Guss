@@ -96,6 +96,9 @@ pub enum Command {
     PayLink(Option<String>),
     /// "/retry 12": send entry 12 to Friday again (it was stopped).
     Retry(Option<String>),
+    /// "/switch": which business to work in, for someone linked to several
+    /// on the shared Guss; "/switch <id>" picks one (from the buttons).
+    Switch(Option<String>),
     /// "/start link-<code>": the one-tap link from Friday (plan 16.2).
     StartLink(String),
     /// Opens the scanner (plan 16.3).
@@ -138,6 +141,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "link" | "tautkan" => Command::Link,
         "paylink" | "tautanbayar" | "kiungo" => Command::PayLink(arg),
         "retry" | "kirimulang" | "tumatena" => Command::Retry(arg),
+        "switch" | "ganti" | "badili" => Command::Switch(arg),
         "scan" | "pindai" | "skani" => Command::Scan,
         "print" | "cetak" | "chapa" => Command::Print(arg),
         "drawer" | "laci" | "droo" => Command::Drawer,
@@ -594,6 +598,67 @@ pub fn shared_link_first(language: &str) -> String {
         "Habari! Mimi ni Guss, msaidizi wa duka kwenye Friday. Ili kunitumia, fungua Friday, nenda Guss, kisha bonyeza Link my Telegram (kwenye kompyuta, piga picha msimbo wa QR kwa simu yako).".to_string()
     } else {
         "Hi! I'm Guss, the shop assistant in Friday. To use me, open Friday, go to Guss and press Link my Telegram (on a computer, scan the QR code with your phone).".to_string()
+    }
+}
+
+/// /switch for someone in one business only.
+pub fn switch_one(language: &str, name: &str) -> String {
+    if is_id(language) {
+        format!(
+            "Anda hanya bekerja di {name}. Tautkan Telegram Anda dari Friday bisnis lain untuk berpindah di sini."
+        )
+    } else if is_sw(language) {
+        format!(
+            "Unafanya kazi katika {name} pekee. Unganisha Telegram yako kutoka Friday ya biashara nyingine ili kubadili hapa."
+        )
+    } else {
+        format!(
+            "You work in {name} only. Link your Telegram from another business's Friday to switch here."
+        )
+    }
+}
+
+/// /switch with a choice to make: the buttons follow.
+pub fn switch_pick(language: &str, current: &str) -> String {
+    if is_id(language) {
+        format!("Sekarang Anda bekerja di {current}. Pilih bisnis:")
+    } else if is_sw(language) {
+        format!("Sasa unafanya kazi katika {current}. Chagua biashara:")
+    } else {
+        format!("You're working in {current} now. Pick a business:")
+    }
+}
+
+/// After a pick: everything they send goes there.
+pub fn switched(language: &str, name: &str) -> String {
+    if is_id(language) {
+        format!("Sekarang di {name}. Semua yang Anda kirim masuk ke sana. /switch untuk mengganti.")
+    } else if is_sw(language) {
+        format!("Sasa uko katika {name}. Kila unachotuma kinaenda huko. /switch kubadili.")
+    } else {
+        format!("Now in {name}. Everything you send goes there. /switch to change.")
+    }
+}
+
+/// A pick for a business they aren't linked to (or without shared Guss).
+pub fn switch_refused(language: &str) -> String {
+    if is_id(language) {
+        "Anda tidak tertaut ke bisnis itu. Ketik /switch untuk melihat bisnis Anda.".to_string()
+    } else if is_sw(language) {
+        "Hujaunganishwa na biashara hiyo. Andika /switch kuona biashara zako.".to_string()
+    } else {
+        "You aren't linked to that business. Send /switch to see yours.".to_string()
+    }
+}
+
+/// After linking, for someone now in several businesses.
+pub fn switch_hint(language: &str, n: usize) -> String {
+    if is_id(language) {
+        format!("Anda tertaut ke {n} bisnis. /switch untuk memilih yang sedang Anda kerjakan.")
+    } else if is_sw(language) {
+        format!("Umeunganishwa na biashara {n}. /switch kuchagua unayofanyia kazi.")
+    } else {
+        format!("You're linked to {n} businesses. /switch picks the one you're working in.")
     }
 }
 
@@ -1087,6 +1152,20 @@ pub fn print_job(arg: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn switch_takes_an_optional_business_in_three_languages() {
+        use super::{Command, parse_command};
+        assert_eq!(parse_command("/switch"), Some(Command::Switch(None)));
+        assert_eq!(
+            parse_command("/badili abc-1"),
+            Some(Command::Switch(Some("abc-1".into())))
+        );
+        assert_eq!(
+            parse_command("/ganti@FridayGuss_bot"),
+            Some(Command::Switch(None))
+        );
+    }
 
     #[test]
     fn the_message_box_follows_the_business_packs() {

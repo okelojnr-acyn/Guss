@@ -144,6 +144,17 @@ pub struct SharedBusiness {
     pub currency: String,
     #[serde(default)]
     pub time_zone: String,
+    /// Every shared business this person is linked to, current first
+    /// (Friday from #346; empty from an older Friday).
+    #[serde(default)]
+    pub businesses: Vec<BusinessRef>,
+}
+
+/// One business in /switch's list.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub struct BusinessRef {
+    pub org_id: String,
+    pub name: String,
 }
 
 /// A redeemed "Link my Telegram" code: the person's Guss role, and (from
@@ -219,6 +230,32 @@ impl FridayClient {
             .post(format!("{}/guss/svc/shared/whois", self.base))
             .bearer_auth(&self.key)
             .json(&json!({"telegram_id": telegram_id}))
+            .send()
+            .await
+            .map_err(Self::net)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Self::check(resp)
+            .await?
+            .json()
+            .await
+            .map(Some)
+            .map_err(Self::net)
+    }
+
+    /// Makes `org_id` the business this Telegram user works in (/switch);
+    /// None when they aren't linked there. Friday keeps the choice.
+    pub async fn whois_choose(
+        &self,
+        telegram_id: i64,
+        org_id: &str,
+    ) -> Result<Option<SharedBusiness>, FridayError> {
+        let resp = self
+            .http
+            .post(format!("{}/guss/svc/shared/whois", self.base))
+            .bearer_auth(&self.key)
+            .json(&json!({"telegram_id": telegram_id, "choose": org_id}))
             .send()
             .await
             .map_err(Self::net)?;
@@ -563,6 +600,26 @@ pub fn telegram_id_of(actor_id: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whois_reads_with_or_without_the_business_list() {
+        let old: SharedBusiness =
+            serde_json::from_str(r#"{"org_id":"a","name":"Duka","currency":"KES","time_zone":""}"#)
+                .unwrap();
+        assert!(old.businesses.is_empty());
+        let new: SharedBusiness = serde_json::from_str(
+            r#"{"org_id":"b","name":"Cafe","currency":"KES","time_zone":"","businesses":[{"org_id":"b","name":"Cafe","currency":"KES","time_zone":""},{"org_id":"a","name":"Duka","currency":"KES","time_zone":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(new.businesses.len(), 2);
+        assert_eq!(
+            new.businesses[1],
+            BusinessRef {
+                org_id: "a".into(),
+                name: "Duka".into()
+            }
+        );
+    }
 
     #[test]
     fn a_team_leader_gets_their_team_and_their_teams_requests() {

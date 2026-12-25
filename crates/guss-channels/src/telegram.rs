@@ -241,7 +241,7 @@ where
                 match tenants.of_user(user_id).await {
                     Ok(Some(t)) => {
                         let b = t.orchestrator.business();
-                        linked_reply(
+                        let mut reply = linked_reply(
                             &t.friday,
                             user,
                             msg.chat.id.0,
@@ -249,7 +249,18 @@ where
                             &b.name,
                             &redeemed.guss_role,
                         )
-                        .await
+                        .await;
+                        // Now in several businesses: say how to pick one.
+                        if let Ok(Some(who)) = tenants.router.whois(user_id).await {
+                            if who.businesses.len() > 1 {
+                                reply.push_str("\n\n");
+                                reply.push_str(&telegram_ux::switch_hint(
+                                    &b.language,
+                                    who.businesses.len(),
+                                ));
+                            }
+                        }
+                        reply
                     }
                     _ => telegram_ux::linked_failed(&language, "Friday didn't answer; try again"),
                 }
@@ -264,6 +275,9 @@ where
         };
         send_text(bot, msg.chat.id, &reply).await?;
         return Ok(());
+    }
+    if let Some(Command::Switch(arg)) = msg.text().and_then(telegram_ux::parse_command) {
+        return switch_business(tenants, bot, msg.chat.id, user_id, &language, arg).await;
     }
     match tenants.of_user(user_id).await {
         Ok(Some(t)) => {
@@ -290,6 +304,68 @@ where
             )
             .await?;
             Ok(())
+        }
+    }
+}
+
+/// /switch on the shared bot: the person's businesses as buttons (current
+/// marked), or "/switch <id>" from a button: Friday checks they're linked
+/// there and keeps the choice; this process only forgets who they were.
+async fn switch_business<P, S>(
+    tenants: &Tenants<P, S>,
+    bot: &Bot,
+    chat: ChatId,
+    user_id: i64,
+    language: &str,
+    arg: Option<String>,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    if let Some(org) = arg {
+        let reply = match tenants.router.whois_choose(user_id, org.trim()).await {
+            Ok(Some(b)) => {
+                tenants.forget_user(user_id).await;
+                tracing::info!(user_id, org = %b.org_id, "shared Guss: switched business");
+                telegram_ux::switched(language, &b.name)
+            }
+            Ok(None) => telegram_ux::switch_refused(language),
+            Err(e) => {
+                tracing::warn!(error = %e, "shared Guss: couldn't switch business");
+                telegram_ux::friday_unreachable(language)
+            }
+        };
+        return send_text(bot, chat, &reply).await;
+    }
+    match tenants.router.whois(user_id).await {
+        Ok(Some(b)) if b.businesses.len() > 1 => {
+            let items: Vec<(String, String)> = b
+                .businesses
+                .iter()
+                .map(|x| {
+                    let label = if x.org_id == b.org_id {
+                        format!("\u{2713} {}", x.name)
+                    } else {
+                        x.name.clone()
+                    };
+                    (label, format!("/switch {}", x.org_id))
+                })
+                .collect();
+            let markup = crate::telegram_menu::keyboard(user_id, &items);
+            send_guided(
+                bot,
+                chat,
+                &telegram_ux::switch_pick(language, &b.name),
+                Some(markup.into()),
+            )
+            .await
+        }
+        Ok(Some(b)) => send_text(bot, chat, &telegram_ux::switch_one(language, &b.name)).await,
+        Ok(None) => send_text(bot, chat, &telegram_ux::shared_link_first(language)).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
+            send_text(bot, chat, &telegram_ux::friday_unreachable(language)).await
         }
     }
 }
@@ -1965,6 +2041,16 @@ where
     }
 
     match command {
+        // One business per Guss of its own; switching is the shared bot's.
+        Some(Command::Switch(_)) => {
+            send_text(
+                bot,
+                chat_id,
+                &telegram_ux::switch_one(&language, &business_name),
+            )
+            .await?;
+            return Ok(());
+        }
         Some(Command::Start) => {
             let reply = telegram_ux::welcome(&language, &business_name, &user.first_name);
             send_guided(bot, chat_id, &reply, scan_markup(chat_id.0, &language)).await?;
