@@ -662,6 +662,18 @@ pub fn switch_hint(language: &str, n: usize) -> String {
     }
 }
 
+/// The business is paused (its Friday Host trial or renewal is unpaid):
+/// Guss does nothing for it until it's paid.
+pub fn business_paused(language: &str) -> String {
+    if is_id(language) {
+        "Bisnis ini sedang dijeda sampai dibayar di Friday Host. Tidak ada yang dicatat. Pemilik bisa membayar di fridayhost.dev; jika Anda bekerja di bisnis lain, ketik /switch.".to_string()
+    } else if is_sw(language) {
+        "Biashara hii imesimamishwa hadi ilipiwe kwenye Friday Host. Hakuna kilichorekodiwa. Mmiliki anaweza kulipa kwenye fridayhost.dev; ukifanya kazi katika biashara nyingine, andika /switch.".to_string()
+    } else {
+        "This business is paused until it's paid in Friday Host, so nothing was recorded. The owner can pay at fridayhost.dev; if you work in another business, send /switch.".to_string()
+    }
+}
+
 /// The shared bot couldn't ask Friday who someone is.
 pub fn friday_unreachable(language: &str) -> String {
     if is_id(language) {
