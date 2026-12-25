@@ -251,14 +251,14 @@ where
                         )
                         .await;
                         // Now in several businesses: say how to pick one.
-                        if let Ok(Some(who)) = tenants.router.whois(user_id).await {
-                            if who.businesses.len() > 1 {
-                                reply.push_str("\n\n");
-                                reply.push_str(&telegram_ux::switch_hint(
-                                    &b.language,
-                                    who.businesses.len(),
-                                ));
-                            }
+                        if let Ok(Some(who)) = tenants.router.whois(user_id).await
+                            && who.businesses.len() > 1
+                        {
+                            reply.push_str("\n\n");
+                            reply.push_str(&telegram_ux::switch_hint(
+                                &b.language,
+                                who.businesses.len(),
+                            ));
                         }
                         reply
                     }
