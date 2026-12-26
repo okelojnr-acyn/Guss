@@ -7,6 +7,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Item names follow Friday's products. Linked to Friday, a sale or stock
+  entry whose item isn't exactly one product ("soda" when the shop has
+  Soda 500 ml and Soda 300 ml) asks which one before saving: the closest
+  products as buttons (at most six), "New product: soda", or Cancel; a
+  typo offers the near spelling. An exact name takes Friday's spelling
+  unasked. The sync no longer invents a duplicate product for a vague name.
+- Shared Guss (`GUSS_FRIDAY__SHARED=true` with Friday's `fgs_shared_` key):
+  one bot for every Friday Cloud business that turned Guss on. Friday says
+  which business a Telegram user is in; each business keeps its own SQLite
+  file under `GUSS_FRIDAY__SHARED_DIR` (default `/app/data/orgs`), model
+  budget and sync. Strangers are told to press Link my Telegram in Friday,
+  and when Friday can't be reached nobody is let in.
 - `PostgresStore`, implementing the same `Store` trait as `SqliteStore`,
   behind the `postgres` Cargo feature. Storage backend is now selected at
   runtime from `GUSS_STORE__URL`'s scheme (`sqlite:` vs

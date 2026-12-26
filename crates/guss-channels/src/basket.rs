@@ -226,11 +226,19 @@ pub mod say {
         )
     }
 
-    pub fn sent(prompt: &str, language: &str) -> String {
+    /// Said to the cashier, not the payer: Paystack's own text ("complete
+    /// authorization on your phone") reads as if the cashier must act.
+    pub fn sent(phone: &str, total: &str, language: &str) -> String {
         match lang(language) {
-            Lang::Id => format!("{prompt}\nSaya kabari begitu sudah dibayar."),
-            Lang::Sw => format!("{prompt}\nNitakuambia likishalipwa."),
-            Lang::En => format!("{prompt}\nI'll tell you as soon as it's paid."),
+            Lang::Id => format!(
+                "Permintaan M-Pesa {total} terkirim ke {phone}. Minta pelanggan memasukkan PIN M-Pesa-nya.\nSaya kabari begitu sudah dibayar."
+            ),
+            Lang::Sw => format!(
+                "Ombi la M-Pesa la {total} limetumwa kwa {phone}. Mwambie mteja aweke PIN yake ya M-Pesa.\nNitakuambia likishalipwa."
+            ),
+            Lang::En => format!(
+                "M-Pesa prompt for {total} sent to {phone}. Ask the customer to enter their M-Pesa PIN.\nI'll tell you as soon as it's paid."
+            ),
         }
     }
 

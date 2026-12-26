@@ -572,3 +572,58 @@ pub fn till_sales_missing(language: &str) -> String {
         }
     }
 }
+
+/// "Which soda?" with the products to pick from (buttons in Telegram;
+/// the numbers work when typed), or add it as new.
+pub fn product_question(typed: &str, options: &[String], language: &str) -> String {
+    let list: String = options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!("\n{}. {o}", i + 1))
+        .collect();
+    match (lang(language), options.is_empty()) {
+        (Lang::Id, false) => format!(
+            "\"{typed}\" yang mana?{list}\nBelum ada yang disimpan. Pilih satu, atau balas \"baru\" untuk menambahkannya sebagai produk baru."
+        ),
+        (Lang::Id, true) => format!(
+            "\"{typed}\" tidak ada di produk Anda. Belum ada yang disimpan. Balas \"baru\" untuk menambahkannya, atau ketik nama yang benar."
+        ),
+        (Lang::Sw, false) => format!(
+            "\"{typed}\" ipi?{list}\nBado hakuna kilichohifadhiwa. Chagua moja, au jibu \"mpya\" kuiongeza kama bidhaa mpya."
+        ),
+        (Lang::Sw, true) => format!(
+            "\"{typed}\" haipo kwenye bidhaa zako. Bado hakuna kilichohifadhiwa. Jibu \"mpya\" kuiongeza, au andika jina sahihi."
+        ),
+        (Lang::En, false) => format!(
+            "Which \"{typed}\"?{list}\nNothing is saved yet. Pick one, or reply \"new\" to add it as a new product."
+        ),
+        (Lang::En, true) => format!(
+            "\"{typed}\" isn't one of your products. Nothing is saved yet. Reply \"new\" to add it, or type the right name."
+        ),
+    }
+}
+
+pub fn add_new_product_button(typed: &str, language: &str) -> String {
+    match lang(language) {
+        Lang::Id => format!("Produk baru: {typed}"),
+        Lang::Sw => format!("Bidhaa mpya: {typed}"),
+        Lang::En => format!("New product: {typed}"),
+    }
+}
+
+pub fn cancel_button(language: &str) -> String {
+    match lang(language) {
+        Lang::Id => "Batal".to_string(),
+        Lang::Sw => "Ghairi".to_string(),
+        Lang::En => "Cancel".to_string(),
+    }
+}
+
+/// The product question lapsed: something else was said instead.
+pub fn product_dropped(typed: &str, language: &str) -> String {
+    match lang(language) {
+        Lang::Id => format!("(\"{typed}\" tidak disimpan.)"),
+        Lang::Sw => format!("(\"{typed}\" haikuhifadhiwa.)"),
+        Lang::En => format!("(\"{typed}\" wasn't saved.)"),
+    }
+}

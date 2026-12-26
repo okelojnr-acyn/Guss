@@ -235,6 +235,12 @@ pub struct AppConfig {
 pub struct FridayConfig {
     pub url: Option<String>,
     pub key: Option<String>,
+    /// Friday Host's shared Guss (GUSS_FRIDAY__SHARED=true, key
+    /// fgs_shared_...): one bot for every Friday Cloud business that turned
+    /// it on, each business's books in its own file under `shared_dir`.
+    #[serde(default)]
+    pub shared: bool,
+    pub shared_dir: Option<String>,
 }
 
 /// The HTTP API other apps (the Friday widget) use. Off unless a token is

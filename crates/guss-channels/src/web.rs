@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::orchestrator::Orchestrator;
+use crate::shared::Tenants;
 
 const MAX_CONCURRENT: usize = 4;
 const MAX_TEXT: usize = 2000;
@@ -55,11 +56,51 @@ pub trait Notifier: Send + Sync {
     async fn send_to(&self, telegram_id: i64, text: String, silent: bool) -> Result<(), String>;
 }
 
+/// Whose books a web call works on: this Guss's one business, or (the
+/// shared Guss) the business Friday names in X-Friday-Org.
+pub enum Books<P: LlmProvider, S: Store> {
+    One(Arc<Orchestrator<P, S>>),
+    Shared(Arc<Tenants<P, S>>),
+}
+
+fn org_of(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-friday-org")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
 struct AppState<P: LlmProvider, S: Store> {
-    orchestrator: Arc<Orchestrator<P, S>>,
+    books: Books<P, S>,
     token: String,
     semaphore: Arc<Semaphore>,
     notifier: Option<Arc<dyn Notifier>>,
+}
+
+impl<P, S> AppState<P, S>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    /// None: the shared Guss hasn't built that business since it started.
+    // shortcut: a business is built at its first Telegram message since
+    // start; build it from its id here if Friday's chat needs it sooner.
+    async fn books(&self, headers: &HeaderMap) -> Option<Arc<Orchestrator<P, S>>> {
+        match &self.books {
+            Books::One(o) => Some(o.clone()),
+            Books::Shared(t) => t
+                .built(org_of(headers))
+                .await
+                .map(|t| t.orchestrator.clone()),
+        }
+    }
+}
+
+fn not_started() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "this business hasn't used Guss on Telegram since it last started; send it a message first",
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,8 +118,20 @@ where
     P: LlmProvider + Send + Sync + 'static,
     S: Store + Send + Sync + 'static,
 {
+    router_for(Books::One(orchestrator), token, notifier)
+}
+
+pub fn router_for<P, S>(
+    books: Books<P, S>,
+    token: String,
+    notifier: Option<Arc<dyn Notifier>>,
+) -> Router
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
     let state = Arc::new(AppState {
-        orchestrator,
+        books,
         token,
         semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT)),
         notifier,
@@ -91,6 +144,7 @@ where
         .route("/api/voids", get(voids::<P, S>))
         .route("/api/voids/decide", post(decide::<P, S>))
         .route("/api/notify", post(notify::<P, S>))
+        .route("/api/access-changed", post(access_changed::<P, S>))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(state)
 }
@@ -103,7 +157,15 @@ where
     P: LlmProvider + Send + Sync + 'static,
     S: Store + Send + Sync + 'static,
 {
-    let app = router(orchestrator, config.token, config.notifier);
+    run_for(Books::One(orchestrator), config).await
+}
+
+pub async fn run_for<P, S>(books: Books<P, S>, config: WebConfig) -> Result<(), WebError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    let app = router_for(books, config.token, config.notifier);
     tracing::info!(listen_addr = %config.listen_addr, "web API starting");
     let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
     axum::serve(listener, app).await?;
@@ -163,11 +225,15 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
-    match state.orchestrator.pending_void_list().await {
+    // A business the shared Guss hasn't started yet has no void requests.
+    let Some(o) = state.books(&headers).await else {
+        return Json(serde_json::json!({ "requests": [] })).into_response();
+    };
+    match o.pending_void_list().await {
         Ok(requests) => Json(serde_json::json!({ "requests": requests })).into_response(),
         Err(e) => error(
             StatusCode::BAD_GATEWAY,
-            &e.user_message(&state.orchestrator.business().language),
+            &e.user_message(&o.business().language),
         ),
     }
 }
@@ -191,6 +257,9 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
+    let Some(o) = state.books(&headers).await else {
+        return not_started();
+    };
     let Some(actor) = req.actor.into_actor() else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -199,18 +268,14 @@ where
     };
     // Telegram notices about the decision aren't sent from here; the
     // person who asked sees it in /history.
-    match state
-        .orchestrator
-        .decide_void(&actor, req.number, req.approve)
-        .await
-    {
+    match o.decide_void(&actor, req.number, req.approve).await {
         Ok(outcome) => Json(Reply {
             reply: outcome.reply,
         })
         .into_response(),
         Err(e) => error(
             StatusCode::BAD_GATEWAY,
-            &e.user_message(&state.orchestrator.business().language),
+            &e.user_message(&o.business().language),
         ),
     }
 }
@@ -262,6 +327,37 @@ where
     }
 }
 
+/// Friday: what people here may do changed (an app on or off, a role, a
+/// job). Guss reads each person's buttons again on their next message, so
+/// it never polls Friday for them. Same service token as /api/notify.
+async fn access_changed<P, S>(
+    State(state): State<Arc<AppState<P, S>>>,
+    headers: HeaderMap,
+) -> Response
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    if !token_ok(&state.token, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
+    }
+    crate::telegram::forget_all_packs();
+    // Tokens and the people list carry the old roles and access: fetch fresh ones.
+    let friday = match &state.books {
+        Books::One(o) => o.friday().cloned(),
+        Books::Shared(t) => {
+            // Someone may have joined or left this business.
+            t.forget_users().await;
+            t.built(org_of(&headers)).await.map(|t| t.friday.clone())
+        }
+    };
+    if let Some(f) = friday {
+        f.forget_tokens().await;
+        f.refresh().await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
@@ -277,21 +373,28 @@ async fn health<P: LlmProvider, S: Store>(
 ) -> Json<Health> {
     Json(Health {
         status: "ok",
-        business: state.orchestrator.business().name.clone(),
+        business: match &state.books {
+            Books::One(o) => o.business().name.clone(),
+            Books::Shared(_) => "Friday (shared Guss)".to_string(),
+        },
     })
 }
 
 /// Behind the token: totals tell how busy the business is.
-async fn metrics<P: LlmProvider, S: Store>(
-    State(state): State<Arc<AppState<P, S>>>,
-    headers: HeaderMap,
-) -> Response {
+async fn metrics<P, S>(State(state): State<Arc<AppState<P, S>>>, headers: HeaderMap) -> Response
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
+    let Some(o) = state.books(&headers).await else {
+        return not_started();
+    };
     (
         [("content-type", "text/plain; version=0.0.4")],
-        state.orchestrator.metrics().render(),
+        o.metrics().render(),
     )
         .into_response()
 }
@@ -317,6 +420,9 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
+    let Some(o) = state.books(&headers).await else {
+        return not_started();
+    };
     let text = req.text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT {
         return error(StatusCode::BAD_REQUEST, "text must be 1 to 2000 characters");
@@ -351,15 +457,14 @@ where
         },
         None => Actor::owner("web"),
     };
-    match state
-        .orchestrator
+    match o
         .handle_message_as(&actor, &format!("web:{id}"), SourceChannel::Web, text)
         .await
     {
         Ok(reply) => Json(Reply { reply }).into_response(),
         Err(e) => {
             tracing::warn!(error = %e, "web chat failed");
-            let message = e.user_message(&state.orchestrator.business().language);
+            let message = e.user_message(&o.business().language);
             error(StatusCode::BAD_GATEWAY, &message)
         }
     }
@@ -387,6 +492,9 @@ where
     if !token_ok(&state.token, &headers) {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
     }
+    let Some(o) = state.books(&headers).await else {
+        return not_started();
+    };
     let Some(window) = TimeWindow::parse(q.window.as_deref().unwrap_or("day")) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -412,7 +520,7 @@ where
         }
         _ => Actor::owner("web"),
     };
-    match state.orchestrator.handle_report_for(&actor, window).await {
+    match o.handle_report_for(&actor, window).await {
         Ok(reply) => Json(Reply { reply }).into_response(),
         Err(e) => {
             tracing::warn!(error = %e, "web report failed");

@@ -132,6 +132,41 @@ struct PersonWire {
     reports_to: String,
 }
 
+/// Sent with the shared key: which business a call is about.
+const ORG_HEADER: &str = "X-Friday-Org";
+
+/// A business on Friday Host's shared Guss (Friday's whois answer).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SharedBusiness {
+    pub org_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub time_zone: String,
+    /// Every shared business this person is linked to, current first
+    /// (Friday from #346; empty from an older Friday).
+    #[serde(default)]
+    pub businesses: Vec<BusinessRef>,
+}
+
+/// One business in /switch's list.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub struct BusinessRef {
+    pub org_id: String,
+    pub name: String,
+}
+
+/// A redeemed "Link my Telegram" code: the person's Guss role, and (from
+/// the shared Guss's router) the business it was made in.
+#[derive(Debug, Default, Deserialize)]
+pub struct Redeemed {
+    #[serde(default)]
+    pub guss_role: String,
+    #[serde(default)]
+    pub org_id: String,
+}
+
 #[derive(Deserialize)]
 struct TokenWire {
     token: String,
@@ -141,6 +176,10 @@ struct TokenWire {
 pub struct FridayClient {
     base: String,
     key: String,
+    /// The business this client acts for on Friday Host's shared Guss
+    /// (sent as X-Friday-Org with the shared key); "" for a business's
+    /// own Guss and for the shared Guss's router (Friday ignores it then).
+    org: String,
     http: reqwest::Client,
     people: Mutex<Option<(Instant, Arc<People>)>>,
     /// Keyed by the actor id: "telegram:<id>" or "friday:<user id>".
@@ -161,6 +200,7 @@ impl FridayClient {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
             key: key.into(),
+            org: String::new(),
             http: reqwest::Client::builder()
                 .timeout(HTTP_TIMEOUT)
                 .build()
@@ -171,6 +211,63 @@ impl FridayClient {
             last_forced: Mutex::new(None),
             checked: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A client for one business on the shared Guss (`key` is the shared
+    /// key, "fgs_shared_...").
+    pub fn for_org(base: impl Into<String>, key: impl Into<String>, org: &str) -> Self {
+        Self {
+            org: org.to_string(),
+            ..Self::new(base, key)
+        }
+    }
+
+    /// Shared Guss: the business a Telegram user is linked to, None when
+    /// they aren't linked to any business that uses it.
+    pub async fn whois(&self, telegram_id: i64) -> Result<Option<SharedBusiness>, FridayError> {
+        let resp = self
+            .http
+            .post(format!("{}/guss/svc/shared/whois", self.base))
+            .bearer_auth(&self.key)
+            .json(&json!({"telegram_id": telegram_id}))
+            .send()
+            .await
+            .map_err(Self::net)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Self::check(resp)
+            .await?
+            .json()
+            .await
+            .map(Some)
+            .map_err(Self::net)
+    }
+
+    /// Makes `org_id` the business this Telegram user works in (/switch);
+    /// None when they aren't linked there. Friday keeps the choice.
+    pub async fn whois_choose(
+        &self,
+        telegram_id: i64,
+        org_id: &str,
+    ) -> Result<Option<SharedBusiness>, FridayError> {
+        let resp = self
+            .http
+            .post(format!("{}/guss/svc/shared/whois", self.base))
+            .bearer_auth(&self.key)
+            .json(&json!({"telegram_id": telegram_id, "choose": org_id}))
+            .send()
+            .await
+            .map_err(Self::net)?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Self::check(resp)
+            .await?
+            .json()
+            .await
+            .map(Some)
+            .map_err(Self::net)
     }
 
     /// True (and remembered) if `key` wasn't checked in the last `gap`.
@@ -240,6 +337,7 @@ impl FridayClient {
             .http
             .post(format!("{}/guss/svc/step-up", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .json(&json!({"telegram_id": telegram_id, "action": action}))
             .send()
             .await
@@ -260,6 +358,7 @@ impl FridayClient {
             .http
             .get(format!("{}/guss/svc/step-up/{id}", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .send()
             .await
             .map_err(Self::net)?;
@@ -273,6 +372,7 @@ impl FridayClient {
             .http
             .post(format!("{}/guss/svc/link-code", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .json(&json!({"telegram_id": telegram_id, "name": name}))
             .send()
             .await
@@ -291,6 +391,7 @@ impl FridayClient {
             .http
             .post(format!("{}/guss/svc/bot", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .json(&json!({"username": username}))
             .send()
             .await
@@ -307,20 +408,17 @@ impl FridayClient {
         code: &str,
         telegram_id: i64,
         name: &str,
-    ) -> Result<String, FridayError> {
+    ) -> Result<Redeemed, FridayError> {
         let resp = self
             .http
             .post(format!("{}/guss/svc/redeem", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .json(&json!({"code": code, "telegram_id": telegram_id, "name": name}))
             .send()
             .await
             .map_err(Self::net)?;
-        let v: Value = Self::check(resp).await?.json().await.map_err(Self::net)?;
-        Ok(v.get("guss_role")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string())
+        Self::check(resp).await?.json().await.map_err(Self::net)
     }
 
     /// Linked people and the org's access matrix, cached for a minute.
@@ -335,6 +433,7 @@ impl FridayClient {
             .http
             .get(format!("{}/guss/svc/people", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .send()
             .await
             .map_err(Self::net)?;
@@ -368,6 +467,13 @@ impl FridayClient {
     /// Forget the cached people (after someone links, so it shows at once).
     pub async fn refresh(&self) {
         *self.people.lock().await = None;
+    }
+
+    /// Drops every kept token. Friday bakes Guss's access and the person's
+    /// role into each token (10 minutes); after Friday says access changed,
+    /// the next request asks for a fresh one instead of using the old rights.
+    pub async fn forget_tokens(&self) {
+        self.tokens.lock().await.clear();
     }
 
     /// `refresh` for someone not in the list (they may have just linked),
@@ -422,6 +528,7 @@ impl FridayClient {
             .http
             .post(format!("{}/guss/svc/token", self.base))
             .bearer_auth(&self.key)
+            .header(ORG_HEADER, self.org.as_str())
             .json(&body)
             .send()
             .await
@@ -493,6 +600,26 @@ pub fn telegram_id_of(actor_id: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whois_reads_with_or_without_the_business_list() {
+        let old: SharedBusiness =
+            serde_json::from_str(r#"{"org_id":"a","name":"Duka","currency":"KES","time_zone":""}"#)
+                .unwrap();
+        assert!(old.businesses.is_empty());
+        let new: SharedBusiness = serde_json::from_str(
+            r#"{"org_id":"b","name":"Cafe","currency":"KES","time_zone":"","businesses":[{"org_id":"b","name":"Cafe","currency":"KES","time_zone":""},{"org_id":"a","name":"Duka","currency":"KES","time_zone":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(new.businesses.len(), 2);
+        assert_eq!(
+            new.businesses[1],
+            BusinessRef {
+                org_id: "a".into(),
+                name: "Duka".into()
+            }
+        );
+    }
 
     #[test]
     fn a_team_leader_gets_their_team_and_their_teams_requests() {

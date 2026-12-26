@@ -94,6 +94,12 @@ pub struct Nlu<P: LlmProvider> {
 }
 
 impl<P: LlmProvider> Nlu<P> {
+    /// The model, for callers that phrase rather than read (the owner's
+    /// report summary); every number it writes is checked by the caller.
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
     pub fn new(provider: P, language: impl Into<String>) -> Self {
         Self {
             provider,

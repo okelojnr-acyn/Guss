@@ -21,6 +21,7 @@ figment = { version = "0.10.19", features = ["env", "toml"] }
 guss-channels = { version = "0.1.0", path = "../../crates/guss-channels" }
 guss-core = { version = "0.1.0", path = "../../crates/guss-core" }
 guss-llm = { version = "0.1.0", path = "../../crates/guss-llm" }
+async-trait = "0.1.92"
 guss-nlu = { version = "0.1.0", path = "../../crates/guss-nlu" }
 guss-scheduler = { version = "0.1.0", path = "../../crates/guss-scheduler" }
 guss-store = { version = "0.1.0", path = "../../crates/guss-store" }

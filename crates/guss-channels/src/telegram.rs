@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::friday::FridayClient;
 use crate::orchestrator::{Notify, Orchestrator, Outcome};
+use crate::shared::Tenants;
 use crate::telegram_ux::{self, Command, TelegramAccess};
 use crate::voice_support::VoiceSupport;
 
@@ -125,10 +126,6 @@ where
     S: Store + Send + Sync + 'static,
 {
     let bot = new_bot(bot_token);
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES));
-    let mut tasks = JoinSet::new();
-    let mut offset: i32 = 0;
-
     tracing::info!("Telegram channel starting (long polling)");
     // Friday's "Link my Telegram" button needs this bot's username.
     if let Some(f) = friday.as_ref() {
@@ -154,6 +151,260 @@ where
     }
     let access = Arc::new(access);
 
+    let bot_for_tasks = bot.clone();
+    poll(&bot, move |msg| {
+        let orchestrator = orchestrator.clone();
+        let voice = voice.clone();
+        let bot = bot_for_tasks.clone();
+        let access = access.clone();
+        let friday = friday.clone();
+        async move {
+            if let Err(e) = handle_message(&orchestrator, &voice, &bot, &access, friday, msg).await
+            {
+                tracing::warn!(error = %e, "failed to handle Telegram message");
+            }
+        }
+    })
+    .await
+}
+
+/// Friday Host's shared Guss: one bot for every business on Friday Cloud
+/// that uses it. Who someone is and which business they're in comes from
+/// Friday; each business keeps its own books (`shared::Tenants`).
+pub async fn run_shared<P, S>(
+    tenants: Arc<Tenants<P, S>>,
+    voice: Arc<VoiceSupport>,
+    bot_token: &str,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    let bot = new_bot(bot_token);
+    tracing::info!("shared Guss: Telegram channel starting (long polling)");
+    telegram_ux::apply_profile(&bot, "Friday", "en").await;
+    // Only people Friday knows, even when Friday can't be reached.
+    let access = Arc::new(TelegramAccess {
+        friday_only: true,
+        ..TelegramAccess::default()
+    });
+    let bot_for_tasks = bot.clone();
+    poll(&bot, move |msg| {
+        let (tenants, voice, access) = (tenants.clone(), voice.clone(), access.clone());
+        let bot = bot_for_tasks.clone();
+        async move {
+            if let Err(e) = handle_shared(&tenants, &voice, &bot, &access, msg).await {
+                tracing::warn!(error = %e, "failed to handle a shared Guss message");
+            }
+        }
+    })
+    .await
+}
+
+/// One message to the shared bot: a Link my Telegram code links them;
+/// anyone else goes to their business's Guss, or is told how to link.
+async fn handle_shared<P, S>(
+    tenants: &Tenants<P, S>,
+    voice: &VoiceSupport,
+    bot: &Bot,
+    access: &TelegramAccess,
+    msg: teloxide::types::Message,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    let Some(user) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let user_id = user.id.0 as i64;
+    // Before they're linked, their own Telegram language is all we know.
+    let language = user.language_code.clone().unwrap_or_else(|| "en".into());
+    if !msg.chat.is_private() {
+        send_text(
+            bot,
+            msg.chat.id,
+            &telegram_ux::private_chats_only(&language),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(Command::StartLink(code)) = msg.text().and_then(telegram_ux::parse_command) {
+        let reply = match tenants
+            .router
+            .redeem(&code, user_id, &user.first_name)
+            .await
+        {
+            Ok(redeemed) => {
+                tracing::info!(user_id, org = %redeemed.org_id, "shared Guss: linked from Friday");
+                tenants.forget_user(user_id).await;
+                match tenants.of_user(user_id).await {
+                    Ok(Some(t)) => {
+                        let b = t.orchestrator.business();
+                        let mut reply = linked_reply(
+                            &t.friday,
+                            user,
+                            msg.chat.id.0,
+                            &b.language,
+                            &b.name,
+                            &redeemed.guss_role,
+                        )
+                        .await;
+                        // Now in several businesses: say how to pick one.
+                        if let Ok(Some(who)) = tenants.router.whois(user_id).await
+                            && who.businesses.len() > 1
+                        {
+                            reply.push_str("\n\n");
+                            reply.push_str(&telegram_ux::switch_hint(
+                                &b.language,
+                                who.businesses.len(),
+                            ));
+                        }
+                        reply
+                    }
+                    _ => telegram_ux::linked_failed(&language, "Friday didn't answer; try again"),
+                }
+            }
+            Err(crate::friday::FridayError::Status { body, .. }) => {
+                telegram_ux::linked_failed(&language, &friday_reason(&body))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "shared Guss: couldn't redeem a link");
+                telegram_ux::linked_failed(&language, "Friday didn't answer; try again")
+            }
+        };
+        send_text(bot, msg.chat.id, &reply).await?;
+        return Ok(());
+    }
+    if let Some(Command::Switch(arg)) = msg.text().and_then(telegram_ux::parse_command) {
+        return switch_business(tenants, bot, msg.chat.id, user_id, &language, arg).await;
+    }
+    match tenants.of_user(user_id).await {
+        Ok(Some(t)) => {
+            handle_message(
+                &t.orchestrator,
+                voice,
+                bot,
+                access,
+                Some(t.friday.clone()),
+                msg,
+            )
+            .await
+        }
+        Ok(None) => {
+            send_text(bot, msg.chat.id, &telegram_ux::shared_link_first(&language)).await?;
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
+            send_text(bot, msg.chat.id, &who_failed(&language, &e)).await?;
+            Ok(())
+        }
+    }
+}
+
+/// What to say when Friday couldn't say who someone works for: the business
+/// is paused (unpaid in Friday Host: Friday answers 402), or Friday is away.
+fn who_failed(language: &str, err: &str) -> String {
+    if err.contains("answered 402") {
+        telegram_ux::business_paused(language)
+    } else {
+        telegram_ux::friday_unreachable(language)
+    }
+}
+
+/// /switch on the shared bot: the person's businesses as buttons (current
+/// marked), or "/switch <id>" from a button: Friday checks they're linked
+/// there and keeps the choice; this process only forgets who they were.
+async fn switch_business<P, S>(
+    tenants: &Tenants<P, S>,
+    bot: &Bot,
+    chat: ChatId,
+    user_id: i64,
+    language: &str,
+    arg: Option<String>,
+) -> Result<(), TelegramError>
+where
+    P: LlmProvider + Send + Sync + 'static,
+    S: Store + Send + Sync + 'static,
+{
+    if let Some(org) = arg {
+        let reply = match tenants.router.whois_choose(user_id, org.trim()).await {
+            Ok(Some(b)) => {
+                tenants.forget_user(user_id).await;
+                tracing::info!(user_id, org = %b.org_id, "shared Guss: switched business");
+                telegram_ux::switched(language, &b.name)
+            }
+            Ok(None) => telegram_ux::switch_refused(language),
+            Err(e) => {
+                tracing::warn!(error = %e, "shared Guss: couldn't switch business");
+                who_failed(language, &e.to_string())
+            }
+        };
+        return send_text(bot, chat, &reply).await;
+    }
+    match tenants.router.whois(user_id).await {
+        Ok(Some(b)) if b.businesses.len() > 1 => {
+            let items: Vec<(String, String)> = b
+                .businesses
+                .iter()
+                .map(|x| {
+                    let label = if x.org_id == b.org_id {
+                        format!("\u{2713} {}", x.name)
+                    } else {
+                        x.name.clone()
+                    };
+                    (label, format!("/switch {}", x.org_id))
+                })
+                .collect();
+            let markup = crate::telegram_menu::keyboard(user_id, &items);
+            send_guided(
+                bot,
+                chat,
+                &telegram_ux::switch_pick(language, &b.name),
+                Some(markup.into()),
+            )
+            .await
+        }
+        Ok(Some(b)) => send_text(bot, chat, &telegram_ux::switch_one(language, &b.name)).await,
+        Ok(None) => send_text(bot, chat, &telegram_ux::shared_link_first(language)).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "shared Guss: Friday didn't say who this is");
+            send_text(bot, chat, &who_failed(language, &e.to_string())).await
+        }
+    }
+}
+
+/// What someone sees right after linking from Friday: their buttons as
+/// the person they now are (role and jobs from Friday) and what to try.
+async fn linked_reply(
+    f: &FridayClient,
+    user: &teloxide::types::User,
+    chat: i64,
+    language: &str,
+    business_name: &str,
+    guss_role: &str,
+) -> String {
+    let user_id = user.id.0 as i64;
+    f.refresh().await;
+    tracing::info!(user_id, "linked from Friday");
+    forget_packs(chat);
+    let role = guss_core::people::Role::parse(guss_role).unwrap_or(Role::Staff);
+    let linked = Actor::new(format!("telegram:{user_id}"), user.first_name.clone(), role);
+    refresh_packs(Some(f), &linked, chat, language).await;
+    telegram_ux::linked_ok(language, business_name, packs_of(chat))
+}
+
+/// Long-polls Telegram and runs `handle` on each message (a tapped button
+/// becomes one), at most MAX_CONCURRENT_MESSAGES at a time.
+async fn poll<F, Fut>(bot: &Bot, handle: F) -> Result<(), TelegramError>
+where
+    F: Fn(teloxide::types::Message) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES));
+    let mut tasks = JoinSet::new();
+    let mut offset: i32 = 0;
     let mut failures: u32 = 0;
     loop {
         let updates = match bot
@@ -181,24 +432,21 @@ where
         for update in updates {
             offset = offset.max(update.id.0 as i32 + 1);
 
-            if let UpdateKind::Message(msg) = update.kind {
+            let msg = match update.kind {
+                UpdateKind::Message(msg) => Some(msg),
+                UpdateKind::CallbackQuery(q) => tapped(bot, q).await,
+                _ => None,
+            };
+            if let Some(msg) = msg {
                 let permit = semaphore
                     .clone()
                     .acquire_owned()
                     .await
                     .expect("semaphore never closed");
-                let orchestrator = orchestrator.clone();
-                let voice = voice.clone();
-                let bot = bot.clone();
-                let access = access.clone();
-                let friday = friday.clone();
+                let task = handle(msg);
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) =
-                        handle_message(&orchestrator, &voice, &bot, &access, friday, msg).await
-                    {
-                        tracing::warn!(error = %e, "failed to handle Telegram message");
-                    }
+                    task.await;
                 });
             }
         }
@@ -250,14 +498,19 @@ async fn pay_link<P, S>(
     user_id: i64,
     customer: &str,
     language: &str,
-) -> String
+) -> Result<String, String>
 where
     P: LlmProvider,
     S: Store,
 {
     let token = match friday.token_for(user_id).await {
         Ok(Some(t)) => t,
-        _ => return telegram_ux::link_first(language, &orchestrator.business().name),
+        _ => {
+            return Ok(telegram_ux::link_first(
+                language,
+                &orchestrator.business().name,
+            ));
+        }
     };
     let reply = match friday
         .post(
@@ -268,21 +521,30 @@ where
         .await
     {
         Ok(v) => v,
+        Err(crate::friday::FridayError::Status { status: 404, body }) => {
+            return Err(telegram_ux::paylink_failed(language, &friday_reason(&body)));
+        }
         Err(crate::friday::FridayError::Status { body, .. }) => {
-            return telegram_ux::paylink_failed(language, &friday_reason(&body));
+            return Ok(telegram_ux::paylink_failed(language, &friday_reason(&body)));
         }
         Err(crate::friday::FridayError::Forbidden(why)) => {
-            return telegram_ux::paylink_failed(language, &why);
+            return Ok(telegram_ux::paylink_failed(language, &why));
         }
         Err(e) => {
             tracing::warn!(error = %e, "couldn't get a pay link");
-            return telegram_ux::paylink_failed(language, "Friday didn't answer; try again");
+            return Ok(telegram_ux::paylink_failed(
+                language,
+                "Friday didn't answer; try again",
+            ));
         }
     };
     let (Some(reference), Some(url)) =
         (reply["reference"].as_str(), reply["redirect_url"].as_str())
     else {
-        return telegram_ux::paylink_failed(language, "Friday's answer was incomplete");
+        return Ok(telegram_ux::paylink_failed(
+            language,
+            "Friday's answer was incomplete",
+        ));
     };
     let who = reply["customer"].as_str().unwrap_or(customer);
     let owed = guss_core::money::CurrencyAmount::new(
@@ -299,7 +561,353 @@ where
     {
         tracing::warn!(error = %e, "couldn't keep the pay link note");
     }
-    telegram_ux::paylink_sent(language, who, &owed.to_string(), url)
+    Ok(telegram_ux::paylink_sent(
+        language,
+        who,
+        &owed.to_string(),
+        url,
+    ))
+}
+
+/// A tapped menu button, as the message its person would have typed (None
+/// when the button is forged, someone else's, used or stale: see
+/// telegram_menu). The tap is acknowledged either way so Telegram stops
+/// spinning.
+async fn tapped(bot: &Bot, q: teloxide::types::CallbackQuery) -> Option<Message> {
+    use teloxide::types::{MediaKind, MediaText, MessageKind};
+    let _ = bot.answer_callback_query(q.id.clone()).await;
+    let shown = q.message.as_ref()?.regular_message()?.clone();
+    let Some(command) = q
+        .data
+        .as_deref()
+        .and_then(|d| crate::telegram_menu::take(q.from.id.0 as i64, d))
+    else {
+        let _ = send_text(
+            bot,
+            shown.chat.id,
+            &telegram_ux::button_expired(&q.from.language_code.clone().unwrap_or_default()),
+        )
+        .await;
+        return None;
+    };
+    let mut msg = shown;
+    msg.from = Some(q.from);
+    let MessageKind::Common(common) = &mut msg.kind else {
+        return None;
+    };
+    common.media_kind = MediaKind::Text(MediaText {
+        text: command,
+        entities: Vec::new(),
+        link_preview_options: None,
+    });
+    Some(msg)
+}
+
+/// Looks a pack write up in Friday and says what it will do, with the
+/// action to run on Yes. Err("") when the business doesn't have the app.
+async fn prepare_write(
+    f: &FridayClient,
+    token: &str,
+    w: crate::pack_writes::Write,
+    actor: &Actor,
+) -> Result<(String, serde_json::Value), String> {
+    use crate::deliveries::name_key;
+    use crate::friday::FridayError;
+    use crate::pack_writes::Write;
+    use serde_json::json;
+    let fail = |app: &str, e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => String::new(),
+        e => delivery_error(app, e),
+    };
+    let unit_of = |units: &serde_json::Value, unit: &str| -> Result<serde_json::Value, String> {
+        let want = name_key(unit);
+        let found: Vec<&serde_json::Value> = units
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|u| name_key(u["label"].as_str().unwrap_or("")) == want)
+            .collect();
+        match found.as_slice() {
+            [u] => Ok((*u).clone()),
+            [] => Err(format!("No unit {unit} in Friday, Properties.")),
+            _ => Err(format!(
+                "More than one unit is called {unit}; do it in Friday, Properties."
+            )),
+        }
+    };
+    match w {
+        Write::Dish { dish, on } => {
+            let menu = f
+                .get(token, "/api/hospitality/menu")
+                .await
+                .map_err(|e| fail("Hospitality", e))?;
+            let want = name_key(&dish);
+            let all: Vec<&serde_json::Value> = menu.as_array().into_iter().flatten().collect();
+            let exact: Vec<&&serde_json::Value> = all
+                .iter()
+                .filter(|m| name_key(m["name"].as_str().unwrap_or("")) == want)
+                .collect();
+            let starts: Vec<&&serde_json::Value> = all
+                .iter()
+                .filter(|m| name_key(m["name"].as_str().unwrap_or("")).starts_with(&want))
+                .collect();
+            let hits = if exact.len() == 1 { exact } else { starts };
+            let item = match hits.as_slice() {
+                [m] => (**m).clone(),
+                [] => return Err(format!("No dish called {dish} on the menu.")),
+                more => {
+                    let names: Vec<&str> = more.iter().filter_map(|m| m["name"].as_str()).collect();
+                    return Err(format!(
+                        "More than one dish matches {dish}: {}. Say the full name.",
+                        names.join(", ")
+                    ));
+                }
+            };
+            let name = item["name"].as_str().unwrap_or(&dish).to_string();
+            if item["available"] == on {
+                return Err(if on {
+                    format!("{name} is already on the menu.")
+                } else {
+                    format!("{name} is already off the menu.")
+                });
+            }
+            let mut body = item.clone();
+            body["available"] = json!(on);
+            let q = if on {
+                format!("Put {name} back on the menu?")
+            } else {
+                format!("Mark {name} as finished (off the menu and the website)?")
+            };
+            Ok((
+                q,
+                json!({"kind": "dish", "id": item["id"], "name": name, "on": on, "body": body}),
+            ))
+        }
+        Write::Repair { unit, what } => {
+            let units = f
+                .get(token, "/api/properties/units")
+                .await
+                .map_err(|e| fail("Properties", e))?;
+            let u = unit_of(&units, &unit)?;
+            let tenant = u["lease"]["tenant_name"]
+                .as_str()
+                .unwrap_or(&actor.name)
+                .to_string();
+            let mut what = what;
+            if let Some(c) = what.get(0..1) {
+                what = c.to_uppercase() + &what[1..];
+            }
+            let body = json!({
+                "kind": "repair", "unit_id": u["id"], "name": tenant,
+                "phone": u["lease"]["tenant_phone"].as_str().unwrap_or(""),
+                "note": format!("{what} (logged by {} on Guss)", actor.name),
+            });
+            Ok((
+                format!("Log a repair for {unit}: {what}?"),
+                json!({"kind": "repair", "unit": unit, "what": what, "body": body}),
+            ))
+        }
+        Write::RentPaid {
+            unit,
+            amount_cents,
+            method,
+        } => {
+            let units = f
+                .get(token, "/api/properties/units")
+                .await
+                .map_err(|e| fail("Properties", e))?;
+            let u = unit_of(&units, &unit)?;
+            if u["lease"].is_null() {
+                return Err(format!("{unit} is empty: no tenant to record rent for."));
+            }
+            let tenant = u["lease"]["tenant_name"]
+                .as_str()
+                .unwrap_or("the tenant")
+                .to_string();
+            let bills = f
+                .get(token, "/api/invoicing/invoices?source=properties")
+                .await
+                .map_err(|e| fail("Invoicing", e))?;
+            let owed = crate::pack_writes::owed_bills(&u["lease"]["id"], &bills);
+            let total: i64 = owed.iter().map(|b| b.1).sum();
+            let money = |c: i64| crate::properties::money(c, "KES");
+            if total == 0 {
+                return Err(format!("{tenant} ({unit}) owes no rent."));
+            }
+            let Some(pays) = crate::pack_writes::spread(&owed, amount_cents) else {
+                return Err(format!(
+                    "{tenant} ({unit}) owes {}; record that much or less.",
+                    money(total)
+                ));
+            };
+            let how = match method.as_str() {
+                "mpesa" => "M-Pesa",
+                "bank" => "bank",
+                "card" => "card",
+                _ => "cash",
+            };
+            Ok((
+                format!(
+                    "Record {} rent from {tenant} ({unit}) by {how}? They'll owe {} after.",
+                    money(amount_cents),
+                    money(total - amount_cents)
+                ),
+                json!({"kind": "rent", "unit": unit, "tenant": tenant, "method": method,
+                       "amount": money(amount_cents), "pays": pays}),
+            ))
+        }
+    }
+}
+
+/// Runs a confirmed pack write as the person who said Yes.
+async fn do_write(f: &FridayClient, token: &str, a: &serde_json::Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    match a["kind"].as_str() {
+        Some("dish") => {
+            let path = format!("/api/hospitality/menu/{}", s("id"));
+            let body = serde_json::to_vec(&a["body"]).unwrap_or_default();
+            match f.put_bytes(token, &path, "application/json", body).await {
+                Ok(_) if a["on"] == true => format!("{} is back on the menu.", s("name")),
+                Ok(_) => format!(
+                    "{} is off the menu (and the website) until you say it's back on.",
+                    s("name")
+                ),
+                Err(e) => delivery_error(&s("name"), e),
+            }
+        }
+        Some("repair") => match f.post(token, "/api/properties/requests", &a["body"]).await {
+            Ok(_) => format!(
+                "Logged for {}: {}. It's in Friday, Properties, Requests.",
+                s("unit"),
+                s("what")
+            ),
+            Err(e) => delivery_error(&s("unit"), e),
+        },
+        Some("rent") => {
+            let mut done = 0;
+            for p in a["pays"].as_array().into_iter().flatten() {
+                let (Some(id), Some(cents)) = (p[0].as_str(), p[1].as_i64()) else {
+                    continue;
+                };
+                let body = serde_json::json!({"amount_cents": cents, "method": a["method"]});
+                if let Err(e) = f
+                    .post(
+                        token,
+                        &format!("/api/invoicing/invoices/{id}/payments"),
+                        &body,
+                    )
+                    .await
+                {
+                    // Say what landed, so nothing is recorded twice by trying again.
+                    return format!(
+                        "{}: recorded {done} of the bills, then {}",
+                        s("unit"),
+                        delivery_error("rent", e)
+                    );
+                }
+                done += 1;
+            }
+            format!(
+                "Recorded {} rent from {} ({}).",
+                s("amount"),
+                s("tenant"),
+                s("unit")
+            )
+        }
+        _ => "That button has expired. Send it again.".into(),
+    }
+}
+
+/// Who owes, as /paylink buttons (most owed first); with `typed`, only the
+/// names close to it ("did you mean"). No buttons when nobody matches.
+async fn who_owes(
+    friday: &FridayClient,
+    user_id: i64,
+    typed: Option<&str>,
+    language: &str,
+) -> (String, Option<teloxide::types::InlineKeyboardMarkup>) {
+    let Ok(Some(token)) = friday.token_for(user_id).await else {
+        return (telegram_ux::paylink_usage(language), None);
+    };
+    let debts = friday
+        .get(&token, "/api/invoicing/pos/debts")
+        .await
+        .unwrap_or_default();
+    let rows: Vec<(String, String)> = debts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let name = d["customer"].as_str().filter(|n| !n.is_empty())?;
+            let owed = crate::properties::money(
+                d["owed_cents"].as_i64().unwrap_or(0),
+                d["currency"].as_str().unwrap_or("KES"),
+            );
+            Some((name.to_string(), owed))
+        })
+        .collect();
+    let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let pick: Vec<&str> = match typed {
+        Some(t) => crate::telegram_menu::closest(t, &names),
+        None => names.iter().take(8).copied().collect(),
+    };
+    if pick.is_empty() {
+        return (
+            match typed {
+                Some(_) => telegram_ux::paylink_usage(language),
+                None => telegram_ux::nobody_owes(language),
+            },
+            None,
+        );
+    }
+    let items: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| pick.contains(&r.0.as_str()))
+        .map(|(n, owed)| (format!("{n} · {owed}"), format!("/paylink {n}")))
+        .collect();
+    let ask = match typed {
+        Some(t) => telegram_ux::did_you_mean(language, t),
+        None => telegram_ux::paylink_pick(language),
+    };
+    (ask, Some(crate::telegram_menu::keyboard(user_id, &items)))
+}
+
+/// Approve / Reject buttons for each void request this person may decide.
+async fn decide_buttons<P, S>(
+    orchestrator: &Orchestrator<P, S>,
+    actor: &Actor,
+    user_id: i64,
+    language: &str,
+) -> Option<teloxide::types::InlineKeyboardMarkup>
+where
+    P: LlmProvider,
+    S: Store,
+{
+    // shortcut: team leaders decide only their team's requests and this list isn't filtered by team, so they type /approve N; add requested_by_id to PendingVoid to give them buttons.
+    if !actor.role.can(guss_core::people::Action::DecideVoids)
+        || actor.role == guss_core::people::Role::TeamLeader
+    {
+        return None;
+    }
+    let pending = orchestrator.pending_void_list().await.ok()?;
+    let (yes, no) = telegram_ux::approve_reject(language);
+    let rows: Vec<Vec<teloxide::types::InlineKeyboardButton>> = pending
+        .iter()
+        .take(10)
+        .map(|p| {
+            vec![
+                teloxide::types::InlineKeyboardButton::callback(
+                    format!("{yes} #{}", p.number),
+                    crate::telegram_menu::offer(user_id, &format!("/approve {}", p.number)),
+                ),
+                teloxide::types::InlineKeyboardButton::callback(
+                    format!("{no} #{}", p.number),
+                    crate::telegram_menu::offer(user_id, &format!("/reject {}", p.number)),
+                ),
+            ]
+        })
+        .collect();
+    (!rows.is_empty()).then(|| teloxide::types::InlineKeyboardMarkup::new(rows))
 }
 
 /// Friday's {"detail": "..."} reason, or the body as it came.
@@ -350,18 +958,429 @@ async fn parcels(
     let mut lines = Vec::with_capacity(codes.len());
     for (code, _) in codes {
         let body = serde_json::json!({"code": code, "action": action});
-        lines.push(match friday.post(token, "/api/fleets/parcels/scan", &body).await {
-            Ok(_) => format!("{code}: {done}"),
-            Err(crate::friday::FridayError::Forbidden(m)) if m.contains("guss has no") => {
-                return "Guss may not use Fleets yet (Friday: Apps & integrations, Guss, Fleets: write).".into();
-            }
-            Err(crate::friday::FridayError::Forbidden(m) | crate::friday::FridayError::Status { body: m, .. }) => {
-                format!("{code}: not done, {}", friday_reason(&m))
-            }
-            Err(e) => format!("{code}: not done, {e}"),
-        });
+        lines.push(
+            match friday.post(token, "/api/fleets/parcels/scan", &body).await {
+                Ok(_) => format!("{code}: {done}"),
+                Err(crate::friday::FridayError::Forbidden(m)) if no_access(&m).is_some() => {
+                    return no_access(&m).unwrap_or_default();
+                }
+                Err(
+                    crate::friday::FridayError::Forbidden(m)
+                    | crate::friday::FridayError::Status { body: m, .. },
+                ) => {
+                    format!("{code}: not done, {}", friday_reason(&m))
+                }
+                Err(e) => format!("{code}: not done, {e}"),
+            },
+        );
     }
     lines.join("\n")
+}
+
+/// A delivery command, run in Friday Fleets as the person who sent it
+/// (their own Friday token: Fleets checks who may do what).
+async fn delivery(
+    friday: &FridayClient,
+    actor: &Actor,
+    cmd: crate::deliveries::Command,
+    language: &str,
+    business: &str,
+) -> String {
+    use crate::deliveries::{Command, name_key};
+    let token = match friday.token_for_actor(&actor.id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return telegram_ux::link_first(language, business),
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't get a Friday token for a delivery");
+            return "Friday didn't answer; try again.".into();
+        }
+    };
+    let find = |code: &str| format!("/api/fleets/parcels?code={code}");
+    match cmd {
+        Command::Scan { code, action } => parcels(friday, &token, action, &[(code, 1.0)]).await,
+        Command::Where { code } => match friday.get(&token, &find(&code)).await {
+            Ok(v) => match v.as_array().and_then(|a| a.first()) {
+                Some(p) => {
+                    let status = match p["status"].as_str().unwrap_or("") {
+                        "out_for_delivery" => "out for delivery",
+                        "delivered" => "delivered",
+                        "returned" => "returned",
+                        _ => "received, not out yet",
+                    };
+                    let with = p["holder_email"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|h| format!(", with {h}"))
+                        .unwrap_or_default();
+                    let to = p["destination"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!(" (to {d})"))
+                        .unwrap_or_default();
+                    format!("{code}: {status}{with}{to}")
+                }
+                None => format!("No parcel {code} that you can see."),
+            },
+            Err(e) => delivery_error(&code, e),
+        },
+        Command::Assign { code, driver } => {
+            let parcel = match friday.get(&token, &find(&code)).await {
+                Ok(v) => v.as_array().and_then(|a| a.first()).cloned(),
+                Err(e) => return delivery_error(&code, e),
+            };
+            let Some(parcel) = parcel else {
+                return format!("No parcel {code} that you can see.");
+            };
+            let members = friday
+                .get(&token, "/orgs/members")
+                .await
+                .unwrap_or_default();
+            let want = name_key(&driver);
+            let drivers: Vec<&serde_json::Value> = members
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|m| {
+                            m["perms"]
+                                .as_array()
+                                .is_some_and(|p| p.iter().any(|x| x == "logistics"))
+                        })
+                        .filter(|m| {
+                            let n = name_key(m["full_name"].as_str().unwrap_or(""));
+                            !want.is_empty() && (n == want || n.starts_with(&want))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let [d] = drivers.as_slice() else {
+                return if drivers.is_empty() {
+                    format!(
+                        "No driver called {driver}. Drivers are people with the logistics job in Friday, People."
+                    )
+                } else {
+                    format!("More than one driver matches {driver}; use their full name.")
+                };
+            };
+            let body = serde_json::json!({
+                "user_id": d["user_id"], "email": d["email"], "name": d["full_name"],
+            });
+            let path = format!(
+                "/api/fleets/parcels/{}/assign",
+                parcel["id"].as_str().unwrap_or("")
+            );
+            match friday.post(&token, &path, &body).await {
+                Ok(_) => format!(
+                    "{code}: assigned to {}; they've been told.",
+                    d["full_name"].as_str().unwrap_or(&driver)
+                ),
+                Err(e) => delivery_error(&code, e),
+            }
+        }
+    }
+}
+
+/// Has Friday send the guest at `table` the M-Pesa prompt for the open bill
+/// (the till's Paystack sale with Hospitality's bill_ref: paying closes the
+/// table), then watches it for three minutes; not paid -> cancelled.
+async fn table_prompt(
+    f: Arc<FridayClient>,
+    bot: Bot,
+    chat_id: ChatId,
+    token: String,
+    table: String,
+    phone: String,
+    currency: String,
+) -> String {
+    use crate::deliveries::name_key;
+    let title = format!("Table {}", table.to_uppercase());
+    let orders = match f.get(&token, "/api/hospitality/orders").await {
+        Ok(o) => o,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let want = name_key(&table);
+    let open: Vec<&serde_json::Value> = orders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| name_key(o["table_name"].as_str().unwrap_or("")) == want)
+        .collect();
+    let order = match open.as_slice() {
+        [o] => *o,
+        [] => return format!("No open bill for {title}."),
+        _ => return format!("{title} has more than one open bill; take payment at the till."),
+    };
+    let bill = match f
+        .get(
+            &token,
+            &format!(
+                "/api/hospitality/orders/{}/bill",
+                order["id"].as_str().unwrap_or("")
+            ),
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let amount_cents = order["total_cents"].as_i64().unwrap_or(0);
+    let body = serde_json::json!({
+        "channel": "guss",
+        "client_sale_id": format!("guss:table:{}", order["id"].as_str().unwrap_or("")),
+        "currency": currency,
+        "amount_cents": amount_cents,
+        "lines": bill["lines"],
+        "bill_ref": bill["bill_ref"],
+        "phone": &phone,
+    });
+    let started = match f
+        .post(&token, "/api/invoicing/pos/sales/pay-with-paystack", &body)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return delivery_error(&title, e),
+    };
+    let invoice_id = started["invoice_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let amount = crate::properties::money(amount_cents, &currency);
+    let reply = format!(
+        "M-Pesa prompt for {amount} ({title}) sent to {phone}. Ask the guest to enter their M-Pesa PIN; I'll tell you when it's paid."
+    );
+    tokio::spawn(async move {
+        let status_path = format!("/api/invoicing/pos/sales/{invoice_id}/status");
+        for _ in 0..36 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            match f.get(&token, &status_path).await {
+                Ok(v) if v["status"] == "paid" => {
+                    let _ = send_text(&bot, chat_id, &format!("{title} paid by M-Pesa: {amount}."))
+                        .await;
+                    return;
+                }
+                Ok(v) if v["status"] == "void" => break,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't check a table prompt"),
+            }
+        }
+        let _ = f
+            .post(
+                &token,
+                &format!("/api/invoicing/pos/sales/{invoice_id}/cancel"),
+                &serde_json::json!({}),
+            )
+            .await;
+        let _ = send_text(
+            &bot,
+            chat_id,
+            &format!("No M-Pesa payment for {title}, so I cancelled the request (if they pay later, it's refunded). The bill is still open."),
+        )
+        .await;
+    });
+    reply
+}
+
+/// Has Friday send the tenant of `unit` the M-Pesa prompt for their oldest
+/// rent bill, then watches the bill for five minutes and says when it's paid.
+/// Not paid in time: the rent simply stays owed (nothing to cancel).
+async fn rent_prompt(
+    f: Arc<FridayClient>,
+    bot: Bot,
+    chat_id: ChatId,
+    token: String,
+    unit: String,
+) -> String {
+    use crate::deliveries::name_key;
+    use crate::friday::FridayError;
+    let fail = |e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => {
+            "Update Friday (Friday Host, Update) to send rent prompts.".to_string()
+        }
+        e => delivery_error(&unit, e),
+    };
+    let units = match f.get(&token, "/api/properties/units").await {
+        Ok(u) => u,
+        Err(e) => return fail(e),
+    };
+    let want = name_key(&unit);
+    let found: Vec<&serde_json::Value> = units
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| name_key(u["label"].as_str().unwrap_or("")) == want)
+        .collect();
+    let u = match found.as_slice() {
+        [u] => *u,
+        [] => return format!("No unit {unit} in Friday, Properties."),
+        _ => {
+            return format!(
+                "More than one unit is called {unit}; send the prompt from Friday, Rent."
+            );
+        }
+    };
+    let lease = &u["lease"];
+    if lease.is_null() {
+        return format!("{unit} is empty: no tenant to ask.");
+    }
+    let tenant = lease["tenant_name"]
+        .as_str()
+        .unwrap_or("the tenant")
+        .to_string();
+    let bills = match f
+        .get(&token, "/api/invoicing/invoices?source=properties")
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let Some(bill) = crate::properties::oldest_owed(&lease["id"], &bills) else {
+        return format!("{tenant} ({unit}) owes no rent.");
+    };
+    let id = bill["id"].as_str().unwrap_or_default().to_string();
+    let sent = match f
+        .post(
+            &token,
+            &format!("/api/invoicing/invoices/{id}/mpesa-prompt"),
+            &serde_json::json!({}),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let amount = crate::properties::money(
+        sent["amount_cents"].as_i64().unwrap_or(0),
+        sent["currency"].as_str().unwrap_or("KES"),
+    );
+    let to = sent["sent_to"]
+        .as_str()
+        .unwrap_or("their phone")
+        .to_string();
+    let reply = format!(
+        "M-Pesa prompt for {amount} sent to {tenant} ({unit}) on {to}. I'll tell you when it's paid."
+    );
+    tokio::spawn(async move {
+        let path = format!("/api/invoicing/invoices/{id}");
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            match f.get(&token, &path).await {
+                Ok(v) if v["status"] == "paid" || v["balance_cents"].as_i64() == Some(0) => {
+                    let _ = send_text(
+                        &bot,
+                        chat_id,
+                        &format!("{unit} rent paid by M-Pesa: {amount} ({tenant})."),
+                    )
+                    .await;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't check a rent prompt"),
+            }
+        }
+        let _ = send_text(
+            &bot,
+            chat_id,
+            &format!("No M-Pesa payment from {tenant} ({unit}) yet; the rent is still owed."),
+        )
+        .await;
+    });
+    reply
+}
+
+/// A hospitality or properties question, answered from Friday as the person
+/// asking. Empty when the business doesn't have that app (404): the model
+/// answers as before.
+async fn pack_reply(
+    f: &FridayClient,
+    token: &str,
+    hosp: Option<crate::hospitality::Ask>,
+    props: Option<crate::properties::Ask>,
+) -> String {
+    use crate::friday::FridayError;
+    let fail = |app: &str, e: FridayError| match e {
+        FridayError::Status { status: 404, .. } => String::new(),
+        e => delivery_error(app, e),
+    };
+    if let Some(ask) = hosp {
+        let menu = match f.get(token, "/api/hospitality/menu").await {
+            Ok(m) => m,
+            Err(e) => return fail("Hospitality", e),
+        };
+        // Without Inventory or open bills, portions are just unknown.
+        let products = f
+            .get(token, "/api/inventory/products")
+            .await
+            .unwrap_or_default();
+        let orders = f
+            .get(token, "/api/hospitality/orders")
+            .await
+            .unwrap_or_default();
+        return crate::hospitality::reply(&ask, &menu, &products, &orders);
+    }
+    match props {
+        Some(crate::properties::Ask::Empty) => match f.get(token, "/api/properties/units").await {
+            Ok(units) => crate::properties::vacant(&units),
+            Err(e) => fail("Properties", e),
+        },
+        Some(crate::properties::Ask::Unpaid) => {
+            let got = async {
+                Ok::<_, FridayError>((
+                    f.get(token, "/api/properties/leases").await?,
+                    f.get(token, "/api/properties/units").await?,
+                    f.get(token, "/api/invoicing/invoices?source=properties")
+                        .await?,
+                ))
+            };
+            match got.await {
+                Ok((leases, units, bills)) => {
+                    crate::properties::unpaid(&leases, &units, &bills, chrono::Utc::now())
+                }
+                Err(e) => fail("Properties", e),
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Friday refusing Guss for an app ("guss has no write access to
+/// hospitality (...)"): which app and what Guss needs, in the owner's words.
+/// It used to say "Fleets" for every app (seen 2026-12-24).
+fn no_access(friday_says: &str) -> Option<String> {
+    let rest = friday_says.split("guss has no ").nth(1)?;
+    let mut words = rest.split_whitespace();
+    let need = words.next()?; // read | write
+    if words.next()? != "access" || words.next()? != "to" {
+        return None;
+    }
+    let app: String = words
+        .next()?
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let mut name = app.clone();
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let what = if need == "write" {
+        "change things in"
+    } else {
+        "read"
+    };
+    Some(format!(
+        "Guss may not {what} {name} yet. The owner allows it in Friday: Apps & integrations, Guss, {name}: {need}."
+    ))
+}
+
+fn delivery_error(code: &str, e: crate::friday::FridayError) -> String {
+    match e {
+        crate::friday::FridayError::Forbidden(ref m) if no_access(m).is_some() => {
+            no_access(m).unwrap_or_default()
+        }
+        crate::friday::FridayError::Forbidden(m)
+        | crate::friday::FridayError::Status { body: m, .. } => {
+            format!("{code}: not done, {}", friday_reason(&m))
+        }
+        e => format!("{code}: not done, {e}"),
+    }
 }
 
 fn friday_reason(body: &str) -> String {
@@ -549,7 +1568,7 @@ where
         "currency": basket.currency,
         "amount_cents": basket.amount_cents,
         "lines": basket.lines,
-        "phone": phone,
+        "phone": &phone,
     });
     let started = match friday
         .post(&token, "/api/invoicing/pos/sales/pay-with-paystack", &body)
@@ -566,12 +1585,15 @@ where
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let prompt = started["prompt"].as_str().unwrap_or("Sent.").to_string();
     let total = guss_core::money::CurrencyAmount::new(
         basket.amount_cents as f64 / 100.0,
         basket.currency.as_str(),
     );
-    let reply = say::sent(&prompt, &language);
+    let reply = match started["prompt"].as_str() {
+        // The same sale asked twice: Friday says it's still waiting.
+        Some(p) if p.starts_with("Already sent") => p.to_string(),
+        _ => say::sent(&phone, &total.to_string(), &language),
+    };
     tokio::spawn(async move {
         let status_path = format!("/api/invoicing/pos/sales/{invoice_id}/status");
         for _ in 0..36 {
@@ -593,7 +1615,7 @@ where
                     &bot,
                     chat_id,
                     &format!("{}\n{saved}", say::paid(&total.to_string(), &language)),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await;
                 return;
@@ -661,10 +1683,16 @@ where
         let reply = match friday {
             None => telegram_ux::link_unavailable(&language),
             Some(f) => match f.redeem(code, user_id, &user.first_name).await {
-                Ok(_) => {
-                    f.refresh().await;
-                    tracing::info!(user_id, "linked from Friday");
-                    telegram_ux::linked_ok(&language, &business_name)
+                Ok(redeemed) => {
+                    linked_reply(
+                        f,
+                        user,
+                        chat_id.0,
+                        &language,
+                        &business_name,
+                        &redeemed.guss_role,
+                    )
+                    .await
                 }
                 Err(crate::friday::FridayError::Status { body, .. }) => {
                     telegram_ux::linked_failed(&language, &friday_reason(&body))
@@ -726,6 +1754,8 @@ where
     {
         actor = actor.with_team(people.team_of(user_id));
     }
+    // The message-box buttons follow the business's packs (every plain reply carries them).
+    refresh_packs(friday, &actor, chat_id.0, &language).await;
     // Owners', managers' and team leaders' own chats get their fuller menu, once per run.
     if role >= Role::TeamLeader
         && MANAGER_MENUS
@@ -736,6 +1766,117 @@ where
         telegram_ux::apply_manager_menu(bot, chat_id, &language, role).await;
     }
     let api = |e: crate::OrchestratorError| TelegramError::Api(e.to_string());
+
+    // The deliveries pack (docs/SKILL-PACKS.md): "delivered WB-1042",
+    // "where is WB-12", "assign WB-12 to Otieno", read without the model.
+    if let (Some(f), Some(cmd)) = (friday, msg.text().and_then(crate::deliveries::parse)) {
+        let reply = delivery(f, &actor, cmd, &language, &business_name).await;
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
+    // The restock pack: "what should I buy?" from Friday Inventory's list.
+    if let (Some(f), Some(true)) = (friday, msg.text().map(crate::restock::is_restock_question)) {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => match f.get(&token, "/api/inventory/restock").await {
+                Ok(rows) => crate::restock::reply(&rows),
+                // An Inventory from before the restock list: the model answers as before.
+                Err(crate::friday::FridayError::Status { status: 404, .. }) => String::new(),
+                Err(e) => delivery_error("Restock", e),
+            },
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        if !reply.is_empty() {
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+    }
+
+    // The hospitality and properties packs: read-only questions, no model.
+    // "how are we doing", "report month": the report without the model.
+    if let Some(window) = msg.text().and_then(crate::owner_report::asked) {
+        let reply = orchestrator
+            .handle_report_for(&actor, window)
+            .await
+            .map_err(api)?;
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
+    // Pack writes ("pilau finished", "log a leak in B3", "B3 paid 25000"): ask first.
+    if let (Some(f), Some(w)) = (friday, msg.text().and_then(crate::pack_writes::parse)) {
+        let asked = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => prepare_write(f, &token, w, &actor).await,
+            Ok(None) => Err(telegram_ux::link_first(&language, &business_name)),
+            Err(_) => Err("Friday didn't answer; try again.".into()),
+        };
+        match asked {
+            Ok((question, action)) => {
+                let (yes, no) = telegram_ux::yes_no(&language);
+                let buttons = crate::telegram_menu::confirm(user_id, action, yes, no);
+                send_guided(bot, chat_id, &question, Some(buttons.into())).await?;
+                return Ok(());
+            }
+            // An app the business doesn't have: the model answers as before.
+            Err(reply) if reply.is_empty() => {}
+            Err(reply) => {
+                send_text(bot, chat_id, &reply).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    // "send rent prompt to B3": the tenant's M-Pesa prompt for their oldest rent bill.
+    if let (Some(f), Some(unit)) = (
+        friday_arc.clone(),
+        msg.text().and_then(crate::properties::prompt_unit),
+    ) {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => rent_prompt(f, bot.clone(), chat_id, token, unit).await,
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
+    // "mpesa prompt table 4 0712 345 678": the table's bill to the guest's phone.
+    if let (Some(f), Some((table, phone))) = (
+        friday_arc.clone(),
+        msg.text().and_then(crate::hospitality::prompt_table),
+    ) {
+        let currency = orchestrator
+            .business()
+            .default_currency
+            .trim()
+            .to_uppercase();
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => {
+                table_prompt(f, bot.clone(), chat_id, token, table, phone, currency).await
+            }
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        send_text(bot, chat_id, &reply).await?;
+        return Ok(());
+    }
+
+    let hosp = msg.text().and_then(crate::hospitality::parse);
+    let props = msg.text().and_then(crate::properties::parse);
+    if let Some(f) = friday
+        && (hosp.is_some() || props.is_some())
+    {
+        let reply = match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => pack_reply(f, &token, hosp, props).await,
+            Ok(None) => telegram_ux::link_first(&language, &business_name),
+            Err(_) => "Friday didn't answer; try again.".into(),
+        };
+        if !reply.is_empty() {
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+    }
 
     // A code from the scan page (plan 16.3).
     if let Some(data) = msg.web_app_data() {
@@ -791,7 +1932,7 @@ where
                     bot,
                     chat_id,
                     crate::basket::say::ready(&language),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await?;
                 return Ok(());
@@ -842,14 +1983,20 @@ where
                 return Ok(());
             }
             (Answer::Other, _) | (_, None) => {
-                send_guided(bot, chat_id, say::lapsed(&language), scan_markup(&language)).await?;
+                send_guided(
+                    bot,
+                    chat_id,
+                    say::lapsed(&language),
+                    scan_markup(chat_id.0, &language),
+                )
+                .await?;
             }
             (Answer::Cancel, Some(_)) => {
                 send_guided(
                     bot,
                     chat_id,
                     say::dropped(&language),
-                    scan_markup(&language),
+                    scan_markup(chat_id.0, &language),
                 )
                 .await?;
                 return Ok(());
@@ -871,7 +2018,7 @@ where
                     .record(&actor, &conversation_key, events)
                     .await
                     .unwrap_or_else(|e| e.user_message(&language));
-                send_guided(bot, chat_id, &reply, scan_markup(&language)).await?;
+                send_guided(bot, chat_id, &reply, scan_markup(chat_id.0, &language)).await?;
                 return Ok(());
             }
             (Answer::Phone(phone), Some(b)) => {
@@ -899,13 +2046,29 @@ where
     }
 
     match command {
+        // One business per Guss of its own; switching is the shared bot's.
+        Some(Command::Switch(_)) => {
+            send_text(
+                bot,
+                chat_id,
+                &telegram_ux::switch_one(&language, &business_name),
+            )
+            .await?;
+            return Ok(());
+        }
         Some(Command::Start) => {
             let reply = telegram_ux::welcome(&language, &business_name, &user.first_name);
-            send_text(bot, chat_id, &reply).await?;
+            send_guided(bot, chat_id, &reply, scan_markup(chat_id.0, &language)).await?;
             return Ok(());
         }
         Some(Command::Help) => {
-            send_text(bot, chat_id, &telegram_ux::help(&language)).await?;
+            send_guided(
+                bot,
+                chat_id,
+                &telegram_ux::help(&language),
+                scan_markup(chat_id.0, &language),
+            )
+            .await?;
             return Ok(());
         }
         Some(Command::Report(arg)) => {
@@ -916,7 +2079,12 @@ where
                     .map_err(api)?,
                 None => telegram_ux::bad_report_window(&language),
             };
-            send_text(bot, chat_id, &reply).await?;
+            let periods = telegram_ux::report_periods(&language)
+                .into_iter()
+                .map(|(label, word)| (label.to_string(), format!("/report {word}")))
+                .collect::<Vec<_>>();
+            let buttons = crate::telegram_menu::keyboard(user_id, &periods);
+            send_guided(bot, chat_id, &reply, Some(buttons.into())).await?;
             return Ok(());
         }
         Some(Command::History) => {
@@ -926,7 +2094,9 @@ where
         }
         Some(Command::Scan) => {
             let url = std::env::var("GUSS_CHANNEL__TELEGRAM_SCAN_URL").unwrap_or_default();
-            match telegram_ux::scan_keyboard(url.trim(), &language) {
+            match telegram_ux::main_keyboard(url.trim(), &language, packs_of(chat_id.0))
+                .filter(|_| !url.trim().is_empty())
+            {
                 Some(keyboard) => {
                     bot.send_message(chat_id, telegram_ux::scan_prompt(&language))
                         .reply_markup(keyboard)
@@ -939,7 +2109,8 @@ where
         }
         Some(Command::Pending) => {
             let reply = orchestrator.pending_voids(&actor).await.map_err(api)?;
-            send_text(bot, chat_id, &reply).await?;
+            let buttons = decide_buttons(orchestrator, &actor, user_id, &language).await;
+            send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
             return Ok(());
         }
         Some(Command::Void(arg)) => {
@@ -971,7 +2142,12 @@ where
         Some(Command::Approve(ref arg)) | Some(Command::Reject(ref arg)) => {
             let approve = matches!(command, Some(Command::Approve(_)));
             let Some((number, _)) = telegram_ux::number_and_rest(arg.as_deref()) else {
-                send_text(bot, chat_id, &telegram_ux::decide_usage(&language)).await?;
+                let buttons = decide_buttons(orchestrator, &actor, user_id, &language).await;
+                let reply = match &buttons {
+                    Some(_) => orchestrator.pending_voids(&actor).await.map_err(api)?,
+                    None => telegram_ux::decide_usage(&language),
+                };
+                send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
                 return Ok(());
             };
             if let Some(stop) = step_up_for_void(
@@ -996,14 +2172,22 @@ where
             return Ok(());
         }
         Some(Command::PayLink(arg)) => {
-            let reply = match (arg.as_deref(), friday) {
-                (None, _) => telegram_ux::paylink_usage(&language),
-                (Some(_), None) => telegram_ux::link_unavailable(&language),
+            let (reply, buttons) = match (arg.as_deref(), friday) {
+                (_, None) => (telegram_ux::link_unavailable(&language), None),
+                (None, Some(f)) => who_owes(f, user_id, None, &language).await,
                 (Some(customer), Some(f)) => {
-                    pay_link(orchestrator, f, &actor, user_id, customer, &language).await
+                    match pay_link(orchestrator, f, &actor, user_id, customer, &language).await {
+                        Ok(reply) => (reply, None),
+                        // Not a customer who owes: the closest names, as buttons.
+                        Err(not_found) => {
+                            let (hint, buttons) =
+                                who_owes(f, user_id, Some(customer), &language).await;
+                            (if buttons.is_some() { hint } else { not_found }, buttons)
+                        }
+                    }
                 }
             };
-            send_text(bot, chat_id, &reply).await?;
+            send_guided(bot, chat_id, &reply, buttons.map(Into::into)).await?;
             return Ok(());
         }
         Some(Command::Print(arg)) => {
@@ -1039,6 +2223,23 @@ where
             let reply = match telegram_ux::number_and_rest(arg.as_deref()) {
                 None => telegram_ux::retry_usage(&language),
                 Some((number, _)) => orchestrator.resend(&actor, number).await.map_err(api)?,
+            };
+            send_text(bot, chat_id, &reply).await?;
+            return Ok(());
+        }
+        Some(Command::Confirm(ref key)) | Some(Command::Cancel(ref key)) => {
+            let yes = matches!(command, Some(Command::Confirm(_)));
+            let action = key
+                .as_deref()
+                .and_then(|k| crate::telegram_menu::claim(user_id, k));
+            let reply = match (action, friday, yes) {
+                (None, _, _) => telegram_ux::button_expired(&language),
+                (Some(_), _, false) => telegram_ux::dropped_write(&language),
+                (Some(_), None, true) => telegram_ux::link_unavailable(&language),
+                (Some(a), Some(f), true) => match f.token_for(user_id).await {
+                    Ok(Some(token)) => do_write(f, &token, &a).await,
+                    _ => telegram_ux::link_first(&language, &business_name),
+                },
             };
             send_text(bot, chat_id, &reply).await?;
             return Ok(());
@@ -1132,7 +2333,14 @@ where
         &orchestrator.just_saved_pay_back(&conversation_key).await,
     );
 
-    send_text(bot, chat_id, &reply_text).await?;
+    // "Which soda?": the products as buttons; a tap answers as if typed.
+    match orchestrator.product_choices(&conversation_key).await {
+        Some(choices) => {
+            let markup = crate::telegram_menu::keyboard(user_id, &choices);
+            send_guided(bot, chat_id, &reply_text, Some(markup.into())).await?;
+        }
+        None => send_text(bot, chat_id, &reply_text).await?,
+    }
 
     if let Some(tts) = &voice.tts {
         match tts.synthesize(&reply_text).await {
@@ -1329,21 +2537,108 @@ async fn deliver(
     Ok(())
 }
 
-/// The scan buttons again, when the scan page is set up.
-fn scan_markup(language: &str) -> Option<teloxide::types::ReplyMarkup> {
+/// Each person's packs (their business's Friday apps and their role), kept
+/// ten minutes so the buttons cost no Friday call per message.
+/// (packs, when read, language) per chat.
+type PackCache = std::collections::HashMap<i64, (telegram_ux::Packs, std::time::Instant, String)>;
+static PACKS: std::sync::LazyLock<std::sync::Mutex<PackCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How long a person's buttons are kept. Friday tells Guss when they change
+/// (POST /api/access-changed: an app, a role, a job), so this is only a
+/// safety net for a missed push, not a poll.
+const PACKS_KEPT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Friday says what people may do changed: everyone's buttons are read
+/// again on their next message.
+pub fn forget_all_packs() {
+    if let Ok(mut m) = PACKS.lock() {
+        m.clear();
+    }
+}
+
+/// Drops a person's kept packs (they just linked: read them again).
+fn forget_packs(chat: i64) {
+    if let Ok(mut m) = PACKS.lock() {
+        m.remove(&chat);
+    }
+}
+
+fn packs_of(chat: i64) -> telegram_ux::Packs {
+    PACKS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&chat).map(|p| p.0))
+        .unwrap_or_default()
+}
+
+/// Reads the person's packs again when the kept copy is older than ten minutes.
+async fn refresh_packs(friday: Option<&FridayClient>, actor: &Actor, chat: i64, language: &str) {
+    let fresh = PACKS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&chat).map(|p| p.1.elapsed() < PACKS_KEPT))
+        .unwrap_or(false);
+    if fresh {
+        return;
+    }
+    let money = actor.role.can(guss_core::people::Action::ReportWholeShop);
+    let mut read_at = std::time::Instant::now();
+    let packs = match friday {
+        // Standalone Guss: its own stock and the report, no Friday apps.
+        None => telegram_ux::Packs::standalone(money),
+        Some(f) => match f.token_for_actor(&actor.id).await {
+            Ok(Some(token)) => match f.get(&token, "/orgs/me/permissions").await {
+                Ok(me) => telegram_ux::Packs::from_permissions(&me, money),
+                Err(e) => {
+                    // Friday didn't say (a kernel from before Friday #334 refuses
+                    // Guss this route): what it knew, else the everyday buttons,
+                    // never none; asked again in a minute, not ten.
+                    tracing::warn!(error = %e, "couldn't read this person's permissions; keeping the everyday buttons");
+                    read_at = read_at
+                        .checked_sub(PACKS_KEPT - std::time::Duration::from_secs(60))
+                        .unwrap_or(read_at);
+                    PACKS
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&chat).map(|p| p.0))
+                        .filter(|p| p.sell || p.stock_in || p.parcels)
+                        .unwrap_or(telegram_ux::Packs::standalone(money))
+                }
+            },
+            _ => telegram_ux::Packs::standalone(money),
+        },
+    };
+    if let Ok(mut m) = PACKS.lock() {
+        m.insert(chat, (packs, read_at, language.to_string()));
+    }
+}
+
+/// The language this chat's person was last answered in.
+fn language_of(chat: i64) -> String {
+    PACKS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&chat).map(|p| p.2.clone()))
+        .unwrap_or_default()
+}
+
+/// The message-box buttons for this chat's person (scan page + their packs).
+fn scan_markup(chat: i64, language: &str) -> Option<teloxide::types::ReplyMarkup> {
     let url = std::env::var("GUSS_CHANNEL__TELEGRAM_SCAN_URL").unwrap_or_default();
-    telegram_ux::scan_keyboard(url.trim(), language).map(Into::into)
+    telegram_ux::main_keyboard(url.trim(), language, packs_of(chat)).map(Into::into)
 }
 
 /// The buttons for what comes after a scan: how the customer pays, what
 /// to do with a checked product, or the scan buttons for the next batch.
 fn next_step(conversation_key: &str, language: &str) -> Option<teloxide::types::ReplyMarkup> {
+    let chat: i64 = conversation_key.parse().unwrap_or_default();
     if crate::basket::waiting(conversation_key) {
         Some(telegram_ux::pay_keyboard(language).into())
     } else if crate::basket::last_checked(conversation_key).is_some() {
         Some(telegram_ux::check_keyboard(language).into())
     } else {
-        scan_markup(language)
+        scan_markup(chat, language)
     }
 }
 
@@ -1365,15 +2660,89 @@ async fn send_guided(
     Ok(())
 }
 
+/// A plain reply, with the person's message-box buttons (so they follow the
+/// business's packs without a message of their own).
 async fn send_text(bot: &Bot, chat_id: ChatId, text: &str) -> Result<(), TelegramError> {
-    bot.send_message(chat_id, text)
-        .await
-        .map_err(|e| TelegramError::Api(e.to_string()))?;
+    let mut msg = bot.send_message(chat_id, text);
+    if chat_id.is_user()
+        && let Some(buttons) = scan_markup(chat_id.0, &language_of(chat_id.0))
+    {
+        msg = msg.reply_markup(buttons);
+    }
+    msg.await.map_err(|e| TelegramError::Api(e.to_string()))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_paused_business_is_told_why_not_that_friday_is_down() {
+        let paused = super::who_failed("en", r#"Friday answered 402: {"code":"suspended"}"#);
+        assert!(paused.contains("paused"), "{paused}");
+        let away = super::who_failed("en", "Friday couldn't be reached: timeout");
+        assert!(!away.contains("paused"), "{away}");
+    }
+
+    #[tokio::test]
+    async fn friday_saying_access_changed_drops_the_kept_buttons() {
+        let owner = Actor::new("telegram:5151", "Owner", Role::Owner);
+        refresh_packs(None, &owner, 5151, "en").await;
+        assert!(packs_of(5151).sell, "kept after the first message");
+        forget_all_packs();
+        assert_eq!(
+            packs_of(5151),
+            telegram_ux::Packs::default(),
+            "read again on the next message"
+        );
+    }
+
+    #[tokio::test]
+    async fn buttons_never_vanish_when_friday_wont_say_what_someone_may_do() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/guss/svc/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"token": "tok", "expires_in": 600})),
+            )
+            .mount(&server)
+            .await;
+        // A Friday from before #334: Guss tokens reach app routes only.
+        Mock::given(method("GET"))
+            .and(path("/orgs/me/permissions"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(
+                    serde_json::json!({"error": "guss tokens only reach app routes"}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let friday = FridayClient::new(server.uri(), "fgs_key");
+        let owner = Actor::new("telegram:4242", "Owner", Role::Owner);
+        refresh_packs(Some(&friday), &owner, 4242, "en").await;
+        let p = packs_of(4242);
+        assert!(p.sell && p.stock_in, "the everyday buttons stay: {p:?}");
+        assert!(p.money, "an owner keeps How are we doing");
+    }
+
+    #[test]
+    fn a_refusal_names_the_app_and_what_guss_needs() {
+        assert_eq!(
+            no_access("guss has no write access to hospitality (an admin sets it in Friday: Integrations, Guss)").as_deref(),
+            Some("Guss may not change things in Hospitality yet. The owner allows it in Friday: Apps & integrations, Guss, Hospitality: write.")
+        );
+        assert_eq!(
+            no_access("guss has no read access to inventory (an admin sets it in Friday: Integrations, Guss)").as_deref(),
+            Some("Guss may not read Inventory yet. The owner allows it in Friday: Apps & integrations, Guss, Inventory: read.")
+        );
+        assert_eq!(no_access("view-only members can't change anything"), None);
+        let refused = crate::friday::FridayError::Forbidden(
+            "guss has no write access to fleets (...)".into(),
+        );
+        assert!(delivery_error("WB-1", refused).contains("Fleets: write"));
+    }
 
     #[tokio::test]
     async fn a_parcel_batch_says_what_happened_to_each() {
@@ -1508,6 +2877,7 @@ WB-9: not done, no parcel WB-9; scan it in first"
             manager_user_ids: vec![],
             owner_chat_id: Some(10),
             allowed_user_ids: vec![],
+            friday_only: false,
         };
         let message: Message =
             serde_json::from_value(sample_message_json(7, 42, "sold 3 rice at 120")).unwrap();
@@ -1548,6 +2918,7 @@ WB-9: not done, no parcel WB-9; scan it in first"
             manager_user_ids: vec![],
             owner_chat_id: Some(42),
             allowed_user_ids: vec![],
+            friday_only: false,
         };
         let message: Message =
             serde_json::from_value(sample_message_json(8, 42, "/start")).unwrap();
@@ -1569,6 +2940,127 @@ WB-9: not done, no parcel WB-9; scan it in first"
             texts[0].starts_with("Hi Test!") && texts[0].contains("/report"),
             "{}",
             texts[0]
+        );
+    }
+
+    const ORG: &str = "207a05e6-c6b0-4035-a475-e9ccb765d73e";
+
+    /// Builds the test shop for the shared Guss and counts how often.
+    struct TestFactory {
+        uri: String,
+        builds: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::shared::TenantFactory<EmptyProvider, SqliteStore> for TestFactory {
+        async fn build(
+            &self,
+            b: &crate::friday::SharedBusiness,
+        ) -> Result<crate::shared::Tenant<EmptyProvider, SqliteStore>, String> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::shared::Tenant {
+                orchestrator: Arc::new(test_orchestrator().await),
+                friday: Arc::new(FridayClient::for_org(&self.uri, "fgs_shared_k", &b.org_id)),
+            })
+        }
+    }
+
+    /// The shared bot: a stranger is told how to link, a Friday outage
+    /// makes nobody an owner, a linked person reaches their business's
+    /// Guss (built once) and its calls to Friday name that business.
+    #[tokio::test]
+    async fn shared_bot_routes_each_person_to_their_business() {
+        use wiremock::matchers::{body_partial_json, path, path_regex};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("(?i)sendmessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": sample_message_json(1, 42, "reply")
+            })))
+            .mount(&server)
+            .await;
+        let whois = |id: i64| {
+            Mock::given(method("POST"))
+                .and(path("/guss/svc/shared/whois"))
+                .and(body_partial_json(json!({"telegram_id": id})))
+        };
+        whois(42)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "org_id": ORG, "name": "Mama Amina", "currency": "KES", "time_zone": "Africa/Nairobi"
+            })))
+            .mount(&server)
+            .await;
+        whois(43)
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "not linked"})))
+            .mount(&server)
+            .await;
+        // Friday is down for the people list: Guss must not fall back to
+        // "no ids configured = anyone is the owner".
+        Mock::given(method("GET"))
+            .and(path("/guss/svc/people"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let factory = Arc::new(TestFactory {
+            uri: server.uri(),
+            builds: Default::default(),
+        });
+        let tenants = crate::shared::Tenants::new(
+            Arc::new(FridayClient::new(server.uri(), "fgs_shared_k")),
+            factory.clone(),
+        );
+        let bot = Bot::new("TEST_TOKEN").set_api_url(server.uri().parse().unwrap());
+        let voice = VoiceSupport::default();
+        let access = TelegramAccess {
+            friday_only: true,
+            ..TelegramAccess::default()
+        };
+        let say = |chat: i64, text: &str| -> Message {
+            serde_json::from_value(sample_message_json(9, chat, text)).unwrap()
+        };
+
+        handle_shared(&tenants, &voice, &bot, &access, say(43, "sold 2 soda"))
+            .await
+            .unwrap();
+        handle_shared(&tenants, &voice, &bot, &access, say(42, "sold 2 soda"))
+            .await
+            .unwrap();
+        handle_shared(&tenants, &voice, &bot, &access, say(42, "sold 1 bread"))
+            .await
+            .unwrap();
+
+        let texts = sent_texts(&server).await;
+        assert!(texts[0].contains("Link my Telegram"), "{texts:?}");
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(
+            texts[1..]
+                .iter()
+                .all(|t| t.contains("connect your Friday account")),
+            "Friday was down, so Guss must refuse, not treat them as the owner: {texts:?}"
+        );
+        assert_eq!(
+            factory.builds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one business, built once"
+        );
+        let people_calls: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path() == "/guss/svc/people")
+            .collect();
+        assert!(!people_calls.is_empty());
+        assert!(
+            people_calls.iter().all(|r| r
+                .headers
+                .get("x-friday-org")
+                .and_then(|v| v.to_str().ok())
+                == Some(ORG)),
+            "calls for the business must name it"
         );
     }
 }
